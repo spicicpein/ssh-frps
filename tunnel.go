@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -12,11 +13,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 
-	"github.com/gofrp/tiny-frpc/pkg/config"
 	"github.com/gofrp/tiny-frpc/pkg/util"
 )
 
@@ -131,11 +132,36 @@ type sshTunnelClient struct {
 	dial      func(target string) (net.Conn, error)
 
 	authMethod ssh.AuthMethod
-	sshConn    *ssh.Client
-	ln         net.Listener
+
+	mu      sync.Mutex
+	sshConn *ssh.Client
+	session *ssh.Session
+	ln      net.Listener
+
+	kaInterval, kaTimeout, hsTimeout time.Duration // копия таймаутов на момент создания
+
+	closeOnce sync.Once
+	closed    chan struct{} // закрывается в Close — останавливает keepalive
+	done      chan struct{} // закрывается, когда Serve закончил работу (туннель умер)
 }
 
+const connectTimeout = 30 * time.Second // весь Connect целиком
+
+// vars, а не const — чтобы тесты могли ускорить.
+var (
+	handshakeTimeout  = 20 * time.Second // SSH-хендшейк с frps
+	keepaliveInterval = 15 * time.Second
+	keepaliveTimeout  = 10 * time.Second
+)
+
+// clientKeyPathOverride — путь к ключу клиента, если нужно подменить стандартный
+// (используется тестами).
+var clientKeyPathOverride string
+
 func defaultPrivateKeyPath() (string, error) {
+	if clientKeyPathOverride != "" {
+		return clientKeyPathOverride, nil
+	}
 	usr, err := user.Current()
 	if err != nil {
 		return "", err
@@ -155,12 +181,17 @@ func publicKeyAuth(path string) (ssh.AuthMethod, error) {
 	return ssh.PublicKeys(signer), nil
 }
 
-func newSSHTunnelClient(localAddr, sshServer, command string, dial func(target string) (net.Conn, error)) (*sshTunnelClient, error) {
+// clientAuthMethod — ключ клиента для входа на frps (~/.ssh/id_rsa).
+func clientAuthMethod() (ssh.AuthMethod, error) {
 	keyPath, err := defaultPrivateKeyPath()
 	if err != nil {
 		return nil, fmt.Errorf("не могу определить путь к приватному ключу: %w", err)
 	}
-	authMethod, err := publicKeyAuth(keyPath)
+	return publicKeyAuth(keyPath)
+}
+
+func newSSHTunnelClient(localAddr, sshServer, command string, dial func(target string) (net.Conn, error)) (*sshTunnelClient, error) {
+	authMethod, err := clientAuthMethod()
 	if err != nil {
 		return nil, err
 	}
@@ -170,21 +201,40 @@ func newSSHTunnelClient(localAddr, sshServer, command string, dial func(target s
 		command:    command,
 		dial:       dial,
 		authMethod: authMethod,
+		kaInterval: keepaliveInterval,
+		kaTimeout:  keepaliveTimeout,
+		hsTimeout:  handshakeTimeout,
+		closed:     make(chan struct{}),
+		done:       make(chan struct{}),
 	}, nil
 }
 
-// Start устанавливает SSH-соединение до frps (через c.dial — напрямую или
-// через прокси) и держит его, пока оно живо. Возвращает ошибку/причину
-// обрыва — в отличие от оригинальной gssh.TunnelClient.Start(), которая
-// на обрыве слушателя молча возвращала nil, из-за чего снаружи было
-// невозможно понять, что туннель умер, и переподключение было нечем
-// триггерить.
-func (c *sshTunnelClient) Start() error {
+// Connect устанавливает SSH-соединение до frps (через c.dial — напрямую или
+// через прокси), регистрирует прокси (команда tcp --remote-port ...) и
+// возвращается, как только туннель готов принимать соединения. Всё целиком
+// ограничено connectTimeout: сервер, который принял TCP, но молчит, не
+// подвесит переключение на резервный. После успеха нужно вызвать Serve.
+func (c *sshTunnelClient) Connect() error {
+	errc := make(chan error, 1)
+	go func() { errc <- c.connect() }()
+	select {
+	case err := <-errc:
+		if err != nil {
+			c.Close()
+		}
+		return err
+	case <-time.After(connectTimeout):
+		c.Close()
+		return fmt.Errorf("таймаут подключения к %s (%s)", c.sshServer, connectTimeout)
+	}
+}
+
+func (c *sshTunnelClient) connect() error {
 	conn, err := c.dial(c.sshServer)
 	if err != nil {
 		return err
 	}
-
+	_ = conn.SetDeadline(time.Now().Add(c.hsTimeout))
 	clientConfig := &ssh.ClientConfig{
 		User:            "v0",
 		Auth:            []ssh.AuthMethod{c.authMethod},
@@ -195,44 +245,129 @@ func (c *sshTunnelClient) Start() error {
 		conn.Close()
 		return fmt.Errorf("SSH-хендшейк с %s не удался: %w", c.sshServer, err)
 	}
-	c.sshConn = ssh.NewClient(rawConn, chans, reqs)
+	_ = conn.SetDeadline(time.Time{})
+	client := ssh.NewClient(rawConn, chans, reqs)
+	if !c.setConn(client) {
+		return errors.New("подключение отменено")
+	}
 
-	l, err := c.sshConn.Listen("tcp", "0.0.0.0:80")
+	l, err := client.Listen("tcp", "0.0.0.0:80")
 	if err != nil {
-		c.sshConn.Close()
 		return err
 	}
+	c.mu.Lock()
 	c.ln = l
+	c.mu.Unlock()
 
-	session, err := c.sshConn.NewSession()
+	session, err := client.NewSession()
 	if err != nil {
-		c.sshConn.Close()
 		return err
 	}
-	defer session.Close()
+	c.mu.Lock()
+	c.session = session
+	c.mu.Unlock()
 
 	if err := session.Start(c.command); err != nil {
-		c.sshConn.Close()
 		return err
 	}
-
 	log.Printf("session start cmd [%v] success", c.command)
-
-	return c.serveListener()
+	go c.keepalive()
+	return nil
 }
 
-func (c *sshTunnelClient) Close() {
-	if c.sshConn != nil {
-		_ = c.sshConn.Close()
+// setConn запоминает соединение; false — клиент уже закрыт (тогда соединение
+// закрывается сразу, чтобы не повиснуть после таймаута Connect).
+func (c *sshTunnelClient) setConn(client *ssh.Client) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	select {
+	case <-c.closed:
+		_ = client.Close()
+		return false
+	default:
 	}
-	if c.ln != nil {
-		_ = c.ln.Close()
-	}
+	c.sshConn = client
+	return true
 }
 
-func (c *sshTunnelClient) serveListener() error {
+// keepalive закрывает туннель, если frps перестал отвечать (тихий обрыв без
+// RST: NAT забыл соединение, провод выдернут). Без этого переключение на
+// резервный frps не сработало бы, пока TCP сам не умрёт — это минуты и часы.
+func (c *sshTunnelClient) keepalive() {
+	t := time.NewTicker(c.kaInterval)
+	defer t.Stop()
+	fails := 0
 	for {
-		conn, err := c.ln.Accept()
+		select {
+		case <-c.closed:
+			return
+		case <-t.C:
+		}
+		c.mu.Lock()
+		client := c.sshConn
+		c.mu.Unlock()
+		if client == nil {
+			return
+		}
+		res := make(chan bool, 1)
+		go func() {
+			_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
+			res <- err == nil // любой ответ (даже отказ) = сервер жив
+		}()
+		select {
+		case ok := <-res:
+			if ok {
+				fails = 0
+				continue
+			}
+		case <-time.After(c.kaTimeout):
+		case <-c.closed:
+			return
+		}
+		fails++
+		if fails >= 2 {
+			log.Printf("туннель %s: frps %s не отвечает — закрываю соединение", c.localAddr, c.sshServer)
+			c.Close()
+			return
+		}
+	}
+}
+
+// Close закрывает всё; безопасно вызывать многократно и из любой горутины.
+func (c *sshTunnelClient) Close() {
+	c.closeOnce.Do(func() {
+		close(c.closed)
+		c.mu.Lock()
+		session, client, ln := c.session, c.sshConn, c.ln
+		c.mu.Unlock()
+		if session != nil {
+			_ = session.Close()
+		}
+		if client != nil {
+			_ = client.Close()
+		}
+		if ln != nil {
+			_ = ln.Close()
+		}
+	})
+}
+
+// Done закрывается, когда туннель окончательно умер (после Serve).
+func (c *sshTunnelClient) Done() <-chan struct{} { return c.done }
+
+// Serve принимает соединения от frps и перекидывает их на localAddr; блокирует
+// до обрыва. По выходу закрывает клиента и Done.
+func (c *sshTunnelClient) Serve() error {
+	defer close(c.done)
+	defer c.Close()
+	c.mu.Lock()
+	ln := c.ln
+	c.mu.Unlock()
+	if ln == nil {
+		return errors.New("туннель не подключён")
+	}
+	for {
+		conn, err := ln.Accept()
 		if err != nil {
 			return err
 		}
@@ -248,45 +383,6 @@ func (c *sshTunnelClient) handleConn(conn net.Conn) {
 		return
 	}
 	_, _ = util.Join(local, conn)
-}
-
-// runTunnel держит один туннель (один прокси из frpc.toml) живым столько,
-// сколько работает программа: пробует способы подключения из chain по
-// очереди, при обрыве уже установленного соединения (не мгновенном сбое,
-// см. connectedThreshold) начинает заново с начала списка — например,
-// чтобы в auto-режиме при восстановлении прямой связи снова
-// предпочесть её прокси.
-func runTunnel(p config.GoSSHParam, chain []namedDialer) {
-	const retryDelay = 10 * time.Second
-	const connectedThreshold = 3 * time.Second
-
-	for {
-		reconnectNow := false
-		for _, d := range chain {
-			tc, err := newSSHTunnelClient(p.LocalAddr, p.ServerAddr, p.SSHExtraCmd, d.dial)
-			if err != nil {
-				log.Printf("туннель %s: %s: не смог подготовиться: %v", p.LocalAddr, d.name, err)
-				continue
-			}
-
-			log.Printf("туннель %s: пробую через %s...", p.LocalAddr, d.name)
-			started := time.Now()
-			startErr := tc.Start()
-			tc.Close()
-
-			if time.Since(started) >= connectedThreshold {
-				log.Printf("туннель %s: соединение через %s оборвалось (%v), переподключаюсь...", p.LocalAddr, d.name, startErr)
-				reconnectNow = true
-				break // начинаем заново с начала списка, не долистывая chain
-			}
-			log.Printf("туннель %s: %s не сработал (%v), пробую следующий способ", p.LocalAddr, d.name, startErr)
-			// не break — пробуем следующий способ подключения в этом же круге
-		}
-		if !reconnectNow {
-			log.Printf("туннель %s: не смог подключиться ни одним способом, жду %s и пробую снова", p.LocalAddr, retryDelay)
-		}
-		time.Sleep(retryDelay)
-	}
 }
 
 // ═══════════════════════════════════════════════════════════════════════

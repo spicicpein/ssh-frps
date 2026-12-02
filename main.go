@@ -237,6 +237,14 @@ type winsshExtra struct {
 	ConnectMode  string            `toml:"connectMode"`
 	ConnectProxy []connectProxyCfg `toml:"connectProxy"`
 
+	// Несколько frps (см. multi_frps.go). Основной сервер — serverAddr/
+	// serverPort/auth.token; здесь — резервные. ServerMode: "all" (все сразу),
+	// "failover" (один, по кругу при обрыве), "primary" (как failover, но с
+	// возвратом на основной).
+	ServerMode          string          `toml:"serverMode"`
+	Servers             []frpsServerCfg `toml:"servers"`
+	PrimaryCheckSeconds int             `toml:"primaryCheckSeconds"`
+
 	// Egress: winssh-tunnel сам становится точкой выхода в интернет —
 	// SOCKS5/HTTP и/или Shadowsocks сервер, доступный снаружи через
 	// собственный [[proxies]] (флаги egressSocks/egressShadowsocks ниже).
@@ -554,9 +562,9 @@ func runApp() {
 
 	dialChain := buildDialerChain(extra)
 
-	for _, p := range params {
-		go runTunnel(p, dialChain)
-	}
+	servers := listServers(cfg.ServerAddr, cfg.ServerPort, extra.Servers)
+	mode := normalizeServerMode(extra.ServerMode, len(servers) > 1)
+	startTunnels(buildTargets(cfg, proxyCfgs, visitorCfgs, servers), mode, dialChain, extra.PrimaryCheckSeconds)
 
 	if port := egressSocksPort(extra); port != 0 {
 		go startEgressSocksServer(port, extra.EgressSocksAuth, extra.EgressSocksUser, extra.EgressSocksPass)
