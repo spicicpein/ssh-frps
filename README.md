@@ -526,6 +526,7 @@ sftp.go                      — SFTP-подсистема
 *_test.go                    — тесты (в том числе с настоящим curl)
 vendor/                      — зависимости целиком: сборка не требует доступа к proxy.golang.org
 BUILD.md                     — сборка exe
+Recomendation for CLIENT.txt — ТЗ на клиент winssh-tunnel-CLIENT (Yggdrasil, протокол управления)
 ```
 
 
