@@ -6,6 +6,7 @@ import (
 	"context"
 	"io"
 	"log"
+	"os"
 	"os/exec"
 	"strings"
 
@@ -37,8 +38,18 @@ func sessionHandler(s ssh.Session) {
 	opts := []conpty.ConPtyOption{
 		conpty.ConPtyDimensions(ptyReq.Window.Width, ptyReq.Window.Height),
 	}
+	// Стартовая папка из shellDir может не существовать (например, под
+	// LocalSystem %USERPROFILE%\\Desktop указывает в systemprofile, где Desktop
+	// нет) — тогда CreateProcess падает с "The directory name is invalid".
+	// Вместо отказа в сессии запускаем шелл в папке конфига и пишем причину.
+	startDirWarn := ""
 	if shellStartDir != "" {
-		opts = append(opts, conpty.ConPtyWorkDir(shellStartDir))
+		if st, err := os.Stat(shellStartDir); err == nil && st.IsDir() {
+			opts = append(opts, conpty.ConPtyWorkDir(shellStartDir))
+		} else {
+			log.Printf("sshd: shellDir %q недоступна (%v) — запускаю шелл в папке конфига", shellStartDir, err)
+			startDirWarn = "[winssh-tunnel] shellDir не существует: " + shellStartDir + " — проверь shellDir в конфиге. Старт в папке программы.\r\n"
+		}
 	}
 	cpty, err := conpty.Start("cmd.exe", opts...)
 	if err != nil {
@@ -64,6 +75,9 @@ func sessionHandler(s ssh.Session) {
 	// при каждом подключении, это чисто косметика. Всё, что после —
 	// приглашение, вывод команд, реальный ввод — уже корректный UTF-8.
 	_, _ = cpty.Write([]byte("chcp 65001>nul\r\n"))
+	if startDirWarn != "" {
+		_, _ = io.WriteString(s, startDirWarn)
+	}
 
 	// Контекст сессии отменяется при обрыве соединения; плюс отменяем сами,
 	// если клиент закрыл ввод (закрыл канал, не закрывая соединение).
@@ -112,7 +126,7 @@ func runPlain(s ssh.Session) {
 	// пишет в OEM-кодировке, SSH-клиент ждёт UTF-8. chcp>nul && ... не
 	// оставляет служебного вывода, только результат самой команды.
 	cmd := exec.Command("cmd.exe", "/c", "chcp 65001>nul && "+cmdline)
-	if shellStartDir != "" {
+	if st, err := os.Stat(shellStartDir); shellStartDir != "" && err == nil && st.IsDir() {
 		cmd.Dir = shellStartDir
 	}
 	cmd.Stdin = s
