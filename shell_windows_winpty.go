@@ -1,4 +1,4 @@
-//go:build windows && legacy
+//go:build windows
 
 package main
 
@@ -6,9 +6,7 @@ import (
 	"io"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/gliderlabs/ssh"
@@ -28,25 +26,18 @@ func dllDir() string {
 	return filepath.Dir(exe)
 }
 
-// sessionHandler — версия для старых Windows (Server 2008R2/Win7 и новее),
-// где ConPTY ещё не существует (появился в 1809/Server 2019). Вместо него —
-// winpty: рабочий, десятилетиями проверенный обходной путь, который получает
-// настоящий терминал (цвета, курсор, интерактивные программы) через скрытое
-// консольное окно, а не голые пайпы без терминальной семантики. Нужны два
-// файла рядом с exe: winpty.dll и winpty-agent.exe (не встроены сознательно —
-// чтобы антивирусы не видели самораспаковывающийся exe и не ругались).
-func sessionHandler(s ssh.Session) {
-	ptyReq, winCh, isPty := s.Pty()
-
-	if !isPty {
-		runPlain(s)
-		return
-	}
-
+// winptySession — интерактивная ssh-сессия для старых Windows (7 / 8 / 8.1 /
+// Server 2008R2–2012R2 и Windows 10 до 1809), где ConPTY ещё не существует.
+// Вместо него — winpty: настоящий терминал (цвета, курсор, интерактивные
+// программы) через скрытое консольное окно. winpty.dll и winpty-agent.exe
+// ВСТРОЕНЫ в exe и распаковываются рядом с ним (в папку программы, не в
+// Temp/AppData) только при первом таком входе — на современных Windows они не
+// создаются вообще.
+func winptySession(s ssh.Session, ptyReq ssh.Pty, winCh <-chan ssh.Window) {
 	dir := dllDir()
-	if _, err := os.Stat(filepath.Join(dir, "winpty.dll")); err != nil {
-		log.Println("sshd: winpty.dll не найден рядом с программой:", err)
-		failSession(s, "Не найден winpty.dll рядом с программой — интерактивный шелл недоступен.\r\n")
+	if err := ensureWinpty(dir); err != nil {
+		log.Println("sshd: не удалось подготовить winpty:", err)
+		failSession(s, "Не удалось подготовить winpty для интерактивного шелла: "+err.Error()+"\r\nНужна запись в папку программы: "+dir+"\r\n")
 		return
 	}
 
@@ -173,35 +164,4 @@ func sessionHandler(s ssh.Session) {
 	case <-procDone:
 	case <-time.After(3 * time.Second):
 	}
-}
-
-// runPlain — то же самое, что в современной версии: выполнение одной
-// команды без псевдотерминала, ConPTY/winpty тут не нужны вообще.
-func runPlain(s ssh.Session) {
-	cmdline := strings.Join(s.Command(), " ")
-	if cmdline == "" {
-		io.WriteString(s, "PTY не запрошен и команда не указана — сделай ssh -t для интерактивного шелла.\r\n")
-		s.Exit(1)
-		return
-	}
-	// Та же история с кракозябрами, что в интерактивном режиме — cmd.exe
-	// пишет в OEM-кодировке, SSH-клиент ждёт UTF-8. chcp>nul && ... не
-	// оставляет служебного вывода, только результат самой команды.
-	cmd := exec.Command("cmd.exe", "/c", "chcp 65001>nul && "+cmdline)
-	if shellStartDir != "" {
-		cmd.Dir = shellStartDir
-	}
-	cmd.Stdin = s
-	cmd.Stdout = s
-	cmd.Stderr = s.Stderr()
-	if err := cmd.Run(); err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			s.Exit(exitErr.ExitCode())
-			return
-		}
-		io.WriteString(s.Stderr(), err.Error()+"\r\n")
-		s.Exit(1)
-		return
-	}
-	s.Exit(0)
 }

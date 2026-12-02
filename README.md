@@ -411,32 +411,41 @@ UTF-8.
 современных версиях.
 
 
-## Минимальная версия Windows и два варианта сборки
+## Один exe для всех версий Windows
 
-| Файл | Для чего | Что нужно рядом |
+Весь проект — **один файл `winssh-tunnel.exe`**: он работает на Windows
+7 / 8 / 8.1 / 10 / 11 и Server 2008R2 и новее и сам выбирает способ запуска
+интерактивного шелла при каждом входе:
+
+| Система | Шелл | Что происходит |
 |---|---|---|
-| `winssh-tunnel.exe` | Windows 10 1809+ / Server 2019+: интерактивный шелл через ConPTY | ничего, один файл |
-| `winssh-tunnel-legacy.exe` | Windows 7 / 8 / 8.1 / Server 2008R2–2012R2: шелл через winpty | `winpty.dll` и `winpty-agent.exe` в той же папке |
+| Windows 10 1809+ / Server 2019+ / 11 | ConPTY | ничего лишнего, файлы не создаются |
+| Windows 7 / 8 / 8.1 / Server 2008R2–2012R2, Windows 10 до 1809 | winpty (встроен в exe) | при первом интерактивном входе рядом с exe появляются `winpty.dll` и `winpty-agent.exe` |
 
-Функции у обоих одинаковые (SSH, SFTP, frp-туннель, egress, служба),
-различается способ запуска интерактивного шелла и тулчейн сборки. ConPTY
-появился только в Windows 10 1809, поэтому на старых системах обычный exe
-выводит понятное сообщение (оно держится 8 секунд, чтобы PuTTY не закрыл
-окно раньше) и завершает сессию; SFTP и одиночные команды
-(`ssh host команда`) от ConPTY не зависят и работают.
+SFTP, frp-туннель, egress, служба и одиночные команды (`ssh host команда`)
+от выбора шелла не зависят.
 
-Legacy собран патченым тулчейном [XTLS/go-win7](https://github.com/XTLS/go-win7):
-стандартный Go убрал поддержку этих систем (последний официально
-поддерживающий их — Go 1.20), а go-win7 — это Go с исправлениями рантайма
-для NT 6.1–6.3. Обычный exe собран стандартным Go и для Windows 7/8/2012
-не предназначен — на них используй legacy.
+**Про распаковку winpty.** На старых системах без ConPTY терминал без winpty
+невозможен: ему нужны `winpty.dll` и отдельный процесс `winpty-agent.exe`
+(DLL можно держать в памяти, а агент — нет, это самостоятельный exe). Поэтому
+оба файла встроены в exe и при необходимости распаковываются **в папку
+программы** (видимое место, не Temp/AppData), с проверкой SHA-256: верный
+файл не перезаписывается, повреждённый заменяется. На современных Windows
+они не создаются вообще. Нужна запись в папку с exe; иначе сессия покажет
+понятную ошибку, а SFTP и одиночные команды продолжат работать. Антивирусы
+иногда реагируют на `winpty-agent.exe` (он создаёт скрытое консольное окно) —
+если так, добавь папку программы в исключения.
 
-**Что проверено:** legacy на Windows Server 2012 — вход, интерактивный шелл,
-стартовая папка, SFTP, завершение `cmd.exe`/`winpty-agent.exe` при закрытии
-окна и по `exit`. Windows 7, 8.1 и Server 2008R2 не проверялись. Windows
-Vista (NT 6.0) go-win7 не заявляет — её поддержка не обещана.
+**Тулчейн.** Для совместимости с Windows 7 exe собирается патченым Go
+[XTLS/go-win7](https://github.com/XTLS/go-win7) (стандартный Go с версии 1.21
+требует Windows 10). Тот же exe работает и на новых системах.
 
-Как собрать legacy самому — в `BUILD-LEGACY.md`.
+**Что проверено:** прежняя отдельная legacy-сборка (winpty) — на Windows
+Server 2012; ConPTY — на Windows 10. Объединённый exe на старых системах пока
+не проверялся, Windows 7, 8.1 и Server 2008R2 тоже. Windows Vista go-win7 не
+заявляет. Сборка только 64-битная (x64).
+
+Как собрать самому — в `BUILD.md`.
 
 
 ## Ограничения (честно, по текущему состоянию)
@@ -471,35 +480,39 @@ Vista (NT 6.0) go-win7 не заявляет — её поддержка не о
 ## Файлы проекта
 
 ```
-winssh-tunnel.exe, winssh-tunnel-legacy.exe   — готовые бинарники
-winpty.dll, winpty-agent.exe                  — нужны только legacy-версии
+winssh-tunnel.exe            — готовый бинарник (один файл на все версии Windows)
+assets/winpty/               — winpty.dll и winpty-agent.exe, встраиваются в exe при сборке
 frpc-example.toml            — пример конфига с подробными комментариями
 main.go                      — конфиг, пароль, порты, ключи, sshd, троттлинг, разбор аргументов
 tunnel.go                    — подключение к frps (direct/proxy/auto), SOCKS5/HTTP-клиенты, переподключение
 egress.go                    — встроенные SOCKS5/HTTP и Shadowsocks серверы
 service_windows.go           — установка и управление службой Windows
 service_other.go             — заглушка для не-Windows платформ
-shell_windows_modern.go      — интерактивный шелл через ConPTY
-shell_windows_legacy.go      — интерактивный шелл через winpty (тег сборки legacy)
+shell_windows.go             — выбор режима сессии (ConPTY/winpty/без терминала)
+shell_windows_conpty.go      — интерактивный шелл через ConPTY
+shell_windows_winpty.go      — интерактивный шелл через встроенный winpty
+winpty_assets_windows.go     — встроенные winpty.dll/winpty-agent.exe
+winpty_extract.go            — проверка хешей и распаковка встроенных файлов
 shell_common_windows.go      — Job Object (уборка процессов сессии), вывод ошибок шелла
 shell_other.go               — заглушка для linux/mac (только для разработки и тестов)
 sftp.go                      — SFTP-подсистема
 *_test.go                    — тесты (в том числе с настоящим curl)
 vendor/                      — зависимости целиком: сборка не требует доступа к proxy.golang.org
-BUILD-LEGACY.md              — сборка legacy-версии
+BUILD.md                     — сборка exe
 ```
 
 
 ## Сборка из исходников
 
 ```bash
-# обычная версия, Go >= 1.23
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -mod=vendor -o winssh-tunnel.exe .
+# боевая сборка: патченый Go (go-win7), см. BUILD.md
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 GOFLAGS=-mod=vendor \
+  ./go-win7-sdk/bin/go build -trimpath -ldflags="-s -w" -o winssh-tunnel.exe .
 
 # тесты (тесты с curl пропускаются, если curl не установлен)
 CGO_ENABLED=0 go test -mod=vendor ./...
 ```
-Legacy-версия собирается другим тулчейном — см. `BUILD-LEGACY.md`.
+Подробности и ссылки на тулчейн — в `BUILD.md`.
 
 
 ## Дальше в разработке

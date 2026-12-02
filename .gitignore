@@ -1,7 +1,7 @@
 # Binaries
 *.dll
-# ...кроме winpty.dll — нужен рядом с winssh-tunnel-legacy.exe (см. BUILD-LEGACY.md)
-!winpty.dll
+# ...кроме встроенного в exe winpty.dll (см. BUILD.md)
+!assets/winpty/winpty.dll
 *.so
 *.dylib
 

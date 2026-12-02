@@ -91,7 +91,7 @@ var configFileName = "frpc.toml"
 // shellStartDir — папка, в которую попадает пользователь сразу после входа
 // по SSH (и откуда выполняются одиночные команды). Задаётся полем shellDir
 // в frpc.toml, читается один раз в runApp() и используется в
-// shell_windows_modern.go / shell_windows_legacy.go. Пусто = дефолтное
+// shell_windows_conpty.go / shell_windows_winpty.go. Пусто = дефолтное
 // поведение cmd.exe (без явной рабочей директории).
 var shellStartDir string
 
@@ -440,7 +440,7 @@ func runApp() {
 	go func() {
 		srv := &ssh.Server{
 			Addr:    addr,
-			Handler: sessionHandler, // из shell_windows_modern.go/shell_windows_legacy.go/shell_other.go
+			Handler: sessionHandler, // из shell_windows.go / shell_other.go
 			SubsystemHandlers: map[string]ssh.SubsystemHandler{
 				"sftp": sftpHandler, // из sftp.go
 			},
