@@ -4,9 +4,11 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log"
 	"os"
+	"os/user"
 	"os/exec"
 	"strings"
 
@@ -21,6 +23,9 @@ import (
 // batch-скрипта — построчным эхом, без посимвольного интерактивного ввода,
 // поэтому набирать что-либо с клавиатуры не получается. ConPTY даёт
 // настоящую консоль, как при обычном локальном логине.
+// buildID — метка сборки, видна в логе и в сообщениях об ошибках шелла.
+const buildID = "2026-12-02-conpty-retry"
+
 func sessionHandler(s ssh.Session) {
 	ptyReq, winCh, isPty := s.Pty()
 
@@ -35,26 +40,60 @@ func sessionHandler(s ssh.Session) {
 		return
 	}
 
-	opts := []conpty.ConPtyOption{
-		conpty.ConPtyDimensions(ptyReq.Window.Width, ptyReq.Window.Height),
-	}
-	// Стартовая папка из shellDir может не существовать (например, под
-	// LocalSystem %USERPROFILE%\\Desktop указывает в systemprofile, где Desktop
-	// нет) — тогда CreateProcess падает с "The directory name is invalid".
-	// Вместо отказа в сессии запускаем шелл в папке конфига и пишем причину.
+	// Список стартовых папок по порядку: shellDir (если существует), текущая
+	// папка процесса, System32, корень диска, "без папки". Первая, с которой
+	// CreateProcess сработал, побеждает; если не сработала ни одна — в
+	// сообщении об ошибке покажем все попытки и контекст (пользователь, cwd).
 	startDirWarn := ""
+	var cands []string
 	if shellStartDir != "" {
 		if st, err := os.Stat(shellStartDir); err == nil && st.IsDir() {
-			opts = append(opts, conpty.ConPtyWorkDir(shellStartDir))
+			cands = append(cands, shellStartDir)
 		} else {
-			log.Printf("sshd: shellDir %q недоступна (%v) — запускаю шелл в папке конфига", shellStartDir, err)
-			startDirWarn = "[winssh-tunnel] shellDir не существует: " + shellStartDir + " — проверь shellDir в конфиге. Старт в папке программы.\r\n"
+			log.Printf("sshd: shellDir %q недоступна (%v) — пробую запасные папки", shellStartDir, err)
+			startDirWarn = "[winssh-tunnel] shellDir не существует: " + shellStartDir + " — проверь shellDir в конфиге.\r\n"
 		}
 	}
-	cpty, err := conpty.Start("cmd.exe", opts...)
-	if err != nil {
-		log.Println("sshd: не удалось поднять ConPTY:", err)
-		failSession(s, "Не удалось запустить шелл: "+err.Error()+"\r\n")
+	if wd, err := os.Getwd(); err == nil {
+		cands = append(cands, wd)
+	}
+	sysRoot := os.Getenv("SystemRoot")
+	if sysRoot == "" {
+		sysRoot = `C:\Windows`
+	}
+	cands = append(cands, sysRoot+`\System32`, `C:\`, "")
+
+	var cpty *conpty.ConPty
+	var attempts []string
+	seen := map[string]bool{}
+	for _, d := range cands {
+		if seen[d] {
+			continue
+		}
+		seen[d] = true
+		opts := []conpty.ConPtyOption{
+			conpty.ConPtyDimensions(ptyReq.Window.Width, ptyReq.Window.Height),
+		}
+		if d != "" {
+			opts = append(opts, conpty.ConPtyWorkDir(d))
+		}
+		c, err := conpty.Start("cmd.exe", opts...)
+		if err == nil {
+			cpty = c
+			log.Printf("sshd: ConPTY запущен, стартовая папка %q (build %s)", d, buildID)
+			break
+		}
+		log.Printf("sshd: ConPTY не стартовал с папкой %q: %v", d, err)
+		attempts = append(attempts, fmt.Sprintf("  папка %q: %v", d, err))
+	}
+	if cpty == nil {
+		who := "?"
+		if u, err := user.Current(); err == nil {
+			who = u.Username
+		}
+		cwd, _ := os.Getwd()
+		failSession(s, fmt.Sprintf("Не удалось запустить шелл (build %s, ptyW=%d ptyH=%d, user=%s, cwd=%q):\r\n%s\r\n",
+			buildID, ptyReq.Window.Width, ptyReq.Window.Height, who, cwd, strings.Join(attempts, "\r\n")))
 		return
 	}
 	defer cpty.Close()
