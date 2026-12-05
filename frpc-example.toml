@@ -13,11 +13,18 @@
 # Адрес твоего VPS (IP или домен) — где крутится frps.
 serverAddr = "ВАШ_VPS_IP_ИЛИ_ДОМЕН"
 
-# ВАЖНО: это порт sshTunnelGateway.bindPort из frps.toml на VPS,
-# а НЕ обычный bindPort самого frps! Это два РАЗНЫХ порта.
-# На frps должно быть примерно так:
-#   bindPort = 7000                    # обычный порт frps (НЕ этот)
-#   sshTunnelGateway.bindPort = 2200   # вот этот нам и нужен
+# ВАЖНО: порт зависит от транспорта (serverProtocol, см. секцию 2б):
+#   serverProtocol = "ssh" (по умолчанию) -> sshTunnelGateway.bindPort из
+#       frps.toml (обычно 2200). Это НЕ обычный bindPort frps — два РАЗНЫХ порта!
+#   "tcp" и "websocket" -> bindPort            (TCP)
+#   "kcp"               -> kcpBindPort         (UDP)
+#   "quic"              -> quicBindPort        (UDP)
+# Пример frps.toml:
+#   bindPort = 7000                    # tcp / websocket
+#   kcpBindPort = 7000                 # kcp (UDP, номер может совпадать с TCP)
+#   quicBindPort = 7001                # quic (UDP)
+#   sshTunnelGateway.bindPort = 2200   # ssh-шлюз (если нужен режим "ssh")
+# На брандмауэре VPS для kcp и quic открывайте именно UDP-порты.
 serverPort = 2200
 
 # Токен — должен СОВПАДАТЬ с auth.token в frps.toml на VPS. Это общий
