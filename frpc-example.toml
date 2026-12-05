@@ -112,11 +112,36 @@ auth.token = "ВАШ_AUTH_TOKEN"
 # serverMode = "primary"
 # primaryCheckSeconds = 30     # период проверки основного (режим primary)
 #
+# ── Транспорт подключения к frps: serverProtocol / protocol ─────────────────
+# serverProtocol (основной) и protocol в [[servers]] выбирают, КАК подключаться:
+#   "ssh"       — SSH-шлюз frps (sshTunnelGateway.bindPort). По умолчанию.
+#                 Только TCP. serverPort = порт шлюза (обычно 2200).
+#   "tcp"       — нативный протокол frp по TCP (bindPort), с TLS и мультиплексом.
+#   "kcp"       — KCP поверх UDP (kcpBindPort на frps): быстрее на каналах с
+#                 потерями и высокой задержкой. serverPort = kcpBindPort.
+#   "quic"      — QUIC поверх UDP (quicBindPort на frps). serverPort = quicBindPort.
+#   "websocket" — WebSocket на bindPort (проходит через HTTP-инфраструктуру).
+#   "wss"       — WebSocket поверх TLS (нужен TLS-терминирующий прокси перед frps).
+# Для нативных режимов serverPort — порт именно этого транспорта на frps, поэтому
+# у серверов с разными протоколами порт указывают явно (port в [[servers]]).
+# Прокси connectProxy/connectMode действуют на ssh/tcp/websocket/wss; kcp и quic
+# идут по UDP и работают только напрямую (прокси для них пропускаются).
+# Дополнительные параметры нативных режимов — стандартные секции frpc:
+# transport.tls.enable, transport.tcpMux, transport.tcpMuxKeepaliveInterval,
+# transport.heartbeatInterval/heartbeatTimeout, transport.quic.*, user, metadatas.
+# Для быстрого переключения серверов программа сокращает обнаружение обрыва
+# (tcpMuxKeepaliveInterval 30 -> 10 с; heartbeat 30/90 -> 10/30 с), если вы
+# не задали свои значения.
+#
+# serverProtocol = "kcp"
+#
+#
 # [[servers]]
 # name = "vps-hetzner"         # необязательно, для логов
 # addr = "ВТОРОЙ_VPS_IP_ИЛИ_ДОМЕН"
-# port = 2200                  # по умолчанию = serverPort основного
+# port = 7000                  # по умолчанию = serverPort основного
 # token = "ТОКЕН_ВТОРОГО"      # по умолчанию = auth.token основного
+# protocol = "tcp"             # ssh|tcp|kcp|quic|websocket|wss; по умолчанию ssh
 #
 # [[servers]]
 # addr = "ТРЕТИЙ_VPS"

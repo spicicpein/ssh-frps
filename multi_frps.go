@@ -27,8 +27,13 @@ import (
 //              (2 проверки подряд) отвечает — поднимаем туннель к нему и
 //              только потом закрываем резервный (без разрыва).
 //
-//  Способ дозвона до КАЖДОГО frps (direct/proxy/auto, connectProxy) общий
-//  и применяется к каждому серверу (см. buildDialerChain в tunnel.go).
+//  Каждый сервер подключается своим транспортом (protocol): ssh (SSH-шлюз
+//  frps, по умолчанию), tcp, kcp, quic, websocket, wss (нативный протокол
+//  frp) — см. native.go. Способ дозвона (direct/proxy/auto, connectProxy)
+//  общий и применяется к каждому серверу (UDP-транспорты — только напрямую).
+//
+//  Сервер = одна «сессия»: все прокси из [[proxies]] регистрируются на нём
+//  сразу, и обрыв любого из них считается обрывом сервера.
 // ═══════════════════════════════════════════════════════════════════════
 
 const (
@@ -38,24 +43,27 @@ const (
 )
 
 // frpsServerCfg — резервный frps из секции [[servers]] frpc.toml. Основной
-// сервер по-прежнему задаётся serverAddr/serverPort/auth.token.
+// сервер по-прежнему задаётся serverAddr/serverPort/auth.token (+ serverProtocol).
 type frpsServerCfg struct {
-	Name  string `toml:"name"`  // необязательно, для логов
-	Addr  string `toml:"addr"`  // IP или домен
-	Port  int    `toml:"port"`  // sshTunnelGateway.bindPort; 0 = как у основного
-	Token string `toml:"token"` // auth.token; пусто = как у основного
+	Name     string `toml:"name"`     // необязательно, для логов
+	Addr     string `toml:"addr"`     // IP или домен
+	Port     int    `toml:"port"`     // порт; 0 = как у основного
+	Token    string `toml:"token"`    // auth.token; пусто = как у основного
+	Protocol string `toml:"protocol"` // ssh|tcp|kcp|quic|websocket|wss; пусто = ssh
 }
 
-// tunnelTarget — один туннель (один прокси) к одному конкретному frps.
-type tunnelTarget struct {
-	label string // человекочитаемо: "frps#2 vps2.example.com:2200"
-	param config.GoSSHParam
-}
-
-// tunnelSession — установленный и работающий туннель.
+// tunnelSession — установленный и работающий туннель (все прокси сервера).
 type tunnelSession interface {
 	Done() <-chan struct{} // закрывается, когда туннель умер
 	Close()
+}
+
+// tunnelTarget — один frps (со всеми прокси) и способы работы с ним.
+type tunnelTarget struct {
+	label string
+	addr  string                        // host:port, для сводки в логе
+	open  func() (tunnelSession, error) // подключиться и вернуть работающую сессию
+	probe func() bool                   // «сервер жив?» без регистрации прокси
 }
 
 type engineTimings struct {
@@ -65,10 +73,8 @@ type engineTimings struct {
 }
 
 type tunnelEngine struct {
-	establish func(t tunnelTarget) (tunnelSession, error)
-	probe     func(t tunnelTarget) bool
-	tm        engineTimings
-	logf      func(format string, args ...any)
+	tm   engineTimings
+	logf func(format string, args ...any)
 }
 
 func sleepOrStop(stop <-chan struct{}, d time.Duration) bool {
@@ -82,7 +88,7 @@ func sleepOrStop(stop <-chan struct{}, d time.Duration) bool {
 	}
 }
 
-// runAll — режим all для ОДНОГО target: держим туннель вечно, при обрыве
+// runAll — режим all для ОДНОГО сервера: держим туннель вечно, при обрыве
 // переподключаемся.
 func (e *tunnelEngine) runAll(stop <-chan struct{}, t tunnelTarget) {
 	for {
@@ -91,7 +97,7 @@ func (e *tunnelEngine) runAll(stop <-chan struct{}, t tunnelTarget) {
 			return
 		default:
 		}
-		sess, err := e.establish(t)
+		sess, err := t.open()
 		if err != nil {
 			e.logf("%s: не удалось подключиться: %v; повтор через %s", t.label, err, e.tm.retryDelay)
 			if !sleepOrStop(stop, e.tm.retryDelay) {
@@ -106,6 +112,7 @@ func (e *tunnelEngine) runAll(stop <-chan struct{}, t tunnelTarget) {
 			return
 		case <-sess.Done():
 			e.logf("%s: соединение оборвалось, переподключаюсь", t.label)
+			sess.Close()
 		}
 		if !sleepOrStop(stop, e.tm.reconnectWait) {
 			return
@@ -113,8 +120,8 @@ func (e *tunnelEngine) runAll(stop <-chan struct{}, t tunnelTarget) {
 	}
 }
 
-// runPriority — режимы failover (back=false) и primary (back=true) для ОДНОГО
-// прокси: targets[0] — основной сервер, дальше резервные по приоритету.
+// runPriority — режимы failover (back=false) и primary (back=true):
+// targets[0] — основной сервер, дальше резервные по приоритету.
 func (e *tunnelEngine) runPriority(stop <-chan struct{}, targets []tunnelTarget, back bool) {
 	n := len(targets)
 	cur, fails := 0, 0
@@ -124,7 +131,7 @@ func (e *tunnelEngine) runPriority(stop <-chan struct{}, targets []tunnelTarget,
 			return
 		default:
 		}
-		sess, err := e.establish(targets[cur])
+		sess, err := targets[cur].open()
 		if err != nil {
 			e.logf("%s: не удалось подключиться: %v", targets[cur].label, err)
 			cur = (cur + 1) % n
@@ -159,6 +166,7 @@ func (e *tunnelEngine) runPriority(stop <-chan struct{}, targets []tunnelTarget,
 				return
 			case <-sess.Done():
 				e.logf("%s: соединение оборвалось", targets[cur].label)
+				sess.Close()
 				if back {
 					cur = 0 // primary: сначала всегда пробуем основной
 				} else {
@@ -166,7 +174,7 @@ func (e *tunnelEngine) runPriority(stop <-chan struct{}, targets []tunnelTarget,
 				}
 				break hold
 			case <-tick:
-				if !e.probe(targets[0]) {
+				if !targets[0].probe() {
 					okStreak = 0
 					continue
 				}
@@ -176,7 +184,7 @@ func (e *tunnelEngine) runPriority(stop <-chan struct{}, targets []tunnelTarget,
 				}
 				// Основной стабильно жив: сначала поднимаем туннель к нему,
 				// потом закрываем резервный — доступ не прерывается.
-				ns, err := e.establish(targets[0])
+				ns, err := targets[0].open()
 				if err != nil {
 					e.logf("%s: основной ответил на проверку, но туннель не поднялся: %v", targets[0].label, err)
 					okStreak = 0
@@ -197,14 +205,67 @@ func (e *tunnelEngine) runPriority(stop <-chan struct{}, targets []tunnelTarget,
 	}
 }
 
-// ── Реальные establish/probe поверх chain (direct/proxy/auto) ─────────────
+// ── SSH-шлюз frps (protocol = ssh) ─────────────────────────────────────────
+
+// multiSession объединяет несколько туннелей (по одному на прокси) в одну
+// сессию: умер любой — умерла вся (закрываем остальные, сервер будет
+// переподключён целиком).
+type multiSession struct {
+	subs []tunnelSession
+	done chan struct{}
+	once sync.Once
+}
+
+func newMultiSession(subs []tunnelSession) *multiSession {
+	m := &multiSession{subs: subs, done: make(chan struct{})}
+	for _, s := range subs {
+		s := s
+		go func() {
+			select {
+			case <-s.Done():
+				m.Close()
+			case <-m.done:
+			}
+		}()
+	}
+	return m
+}
+
+func (m *multiSession) Done() <-chan struct{} { return m.done }
+func (m *multiSession) Close() {
+	m.once.Do(func() {
+		for _, s := range m.subs {
+			s.Close()
+		}
+		close(m.done)
+	})
+}
+
+// establishSSHServer поднимает туннели ко всем прокси сервера через шлюз.
+func establishSSHServer(label string, params []config.GoSSHParam, chain []namedDialer) (tunnelSession, error) {
+	if len(params) == 0 {
+		return nil, fmt.Errorf("в конфиге нет прокси ([[proxies]])")
+	}
+	var subs []tunnelSession
+	for _, p := range params {
+		sub, err := establishViaChain(tunnelTarget{label: fmt.Sprintf("%s [%s]", label, p.LocalAddr)}, p, chain)
+		if err != nil {
+			for _, s := range subs {
+				s.Close()
+			}
+			return nil, err
+		}
+		subs = append(subs, sub)
+	}
+	return newMultiSession(subs), nil
+}
 
 // establishViaChain пробует способы подключения из chain по очереди; успех —
 // когда туннель зарегистрирован на frps и уже обслуживает соединения.
-func establishViaChain(t tunnelTarget, chain []namedDialer) (tunnelSession, error) {
+func establishViaChain(t tunnelTarget, p config.GoSSHParam, chain []namedDialer) (tunnelSession, error) {
 	var errs []string
 	for _, d := range chain {
-		tc, err := newSSHTunnelClient(t.param.LocalAddr, t.param.ServerAddr, t.param.SSHExtraCmd, d.dial)
+		tc, err := newSSHTunnelClient(p.LocalAddr, p.ServerAddr, p.SSHExtraCmd, d.dial)
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", d.name, err))
 			continue
@@ -224,20 +285,20 @@ func establishViaChain(t tunnelTarget, chain []namedDialer) (tunnelSession, erro
 	return nil, fmt.Errorf("%s", strings.Join(errs, "; "))
 }
 
-// probeViaChain — «жив ли frps»: настоящий SSH-хендшейк с нашим ключом, без
+// probeSSHServer — «жив ли frps»: настоящий SSH-хендшейк с нашим ключом, без
 // регистрации прокси. Достаточно одного рабочего способа из chain.
-func probeViaChain(t tunnelTarget, chain []namedDialer) bool {
+func probeSSHServer(serverAddr string, chain []namedDialer) bool {
 	auth, err := clientAuthMethod()
 	if err != nil {
 		return false
 	}
 	for _, d := range chain {
-		conn, err := d.dial(t.param.ServerAddr)
+		conn, err := d.dial(serverAddr)
 		if err != nil {
 			continue
 		}
 		_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
-		c, chans, reqs, err := ssh.NewClientConn(conn, t.param.ServerAddr, &ssh.ClientConfig{
+		c, chans, reqs, err := ssh.NewClientConn(conn, serverAddr, &ssh.ClientConfig{
 			User:            "v0",
 			Auth:            []ssh.AuthMethod{auth},
 			HostKeyCallback: ssh.InsecureIgnoreHostKey(),
@@ -253,19 +314,18 @@ func probeViaChain(t tunnelTarget, chain []namedDialer) bool {
 	return false
 }
 
-// cachedProbe — одна проверка основного на все прокси сразу (иначе каждый из
-// N прокси ходил бы на сервер со своей проверкой).
-func cachedProbe(fn func(tunnelTarget) bool, ttl time.Duration) func(tunnelTarget) bool {
+// cachedProbe — результат проверки кэшируется на ttl.
+func cachedProbe(fn func() bool, ttl time.Duration) func() bool {
 	var mu sync.Mutex
 	var last time.Time
 	var res bool
-	return func(t tunnelTarget) bool {
+	return func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		if time.Since(last) < ttl {
 			return res
 		}
-		res = fn(t)
+		res = fn()
 		last = time.Now()
 		return res
 	}
@@ -274,10 +334,11 @@ func cachedProbe(fn func(tunnelTarget) bool, ttl time.Duration) func(tunnelTarge
 // ── Сборка списка серверов из конфига и запуск ────────────────────────────
 
 type frpsServer struct {
-	label string
-	host  string
-	port  int
-	token string // "" = как у основного
+	label    string
+	host     string
+	port     int
+	token    string // "" = как у основного
+	protocol string // ssh|tcp|kcp|quic|websocket|wss
 }
 
 func normalizeServerMode(m string, hasExtra bool) string {
@@ -299,9 +360,14 @@ func normalizeServerMode(m string, hasExtra bool) string {
 	}
 }
 
-// listServers: основной (из serverAddr/serverPort) + резервные из [[servers]].
-func listServers(mainHost string, mainPort int, extra []frpsServerCfg) []frpsServer {
-	res := []frpsServer{{label: fmt.Sprintf("frps#1 %s", net.JoinHostPort(mainHost, fmt.Sprint(mainPort))), host: mainHost, port: mainPort}}
+// listServers: основной (из serverAddr/serverPort/serverProtocol) + резервные
+// из [[servers]].
+func listServers(mainHost string, mainPort int, mainProtocol string, extra []frpsServerCfg) []frpsServer {
+	mp := normalizeProtocol(mainProtocol, "serverProtocol")
+	res := []frpsServer{{
+		label: fmt.Sprintf("frps#1 %s %s", mp, net.JoinHostPort(mainHost, fmt.Sprint(mainPort))),
+		host:  mainHost, port: mainPort, protocol: mp,
+	}}
 	for i, s := range extra {
 		if strings.TrimSpace(s.Addr) == "" {
 			log.Printf("[[servers]] #%d: не указан addr — пропускаю", i+1)
@@ -311,51 +377,61 @@ func listServers(mainHost string, mainPort int, extra []frpsServerCfg) []frpsSer
 		if port == 0 {
 			port = mainPort
 		}
+		proto := normalizeProtocol(s.Protocol, fmt.Sprintf("[[servers]] #%d", i+1))
 		name := fmt.Sprintf("frps#%d", len(res)+1)
 		if s.Name != "" {
 			name += " " + s.Name
 		}
 		res = append(res, frpsServer{
-			label: fmt.Sprintf("%s %s", name, net.JoinHostPort(s.Addr, fmt.Sprint(port))),
-			host:  s.Addr, port: port, token: s.Token,
+			label: fmt.Sprintf("%s %s %s", name, proto, net.JoinHostPort(s.Addr, fmt.Sprint(port))),
+			host:  s.Addr, port: port, token: s.Token, protocol: proto,
 		})
 	}
 	return res
 }
 
-// buildTargets: для каждого прокси из конфига — по одному target на каждый
-// сервер (одни и те же прокси/remotePort регистрируются на каждом frps).
-func buildTargets(cfg *v1.ClientCommonConfig, proxyCfgs []v1.ProxyConfigurer, visitorCfgs []v1.VisitorConfigurer, servers []frpsServer) [][]tunnelTarget {
-	var perProxy [][]tunnelTarget
-	for si, s := range servers {
-		c := *cfg
-		c.ServerAddr, c.ServerPort = s.host, s.port
-		if s.token != "" {
-			c.Auth.Token = s.token
-			if c.Auth.Method == "" {
-				c.Auth.Method = v1.AuthMethodToken
-			}
-		}
-		params := config.ParseFRPCConfigToGoSSHParam(&c, proxyCfgs, visitorCfgs)
-		for pi, p := range params {
-			if si == 0 {
-				perProxy = append(perProxy, nil)
-			}
-			perProxy[pi] = append(perProxy[pi], tunnelTarget{label: fmt.Sprintf("%s [%s]", s.label, p.LocalAddr), param: p})
-		}
-	}
-	return perProxy
+// tunnelEnv — всё, что нужно для подключения к любому из серверов.
+type tunnelEnv struct {
+	cfg         *v1.ClientCommonConfig
+	proxyCfgs   []v1.ProxyConfigurer
+	visitorCfgs []v1.VisitorConfigurer
+	nativeLoad  nativeLoader
+	chain       []namedDialer
+	probeTTL    time.Duration
 }
 
-// startTunnels запускает все туннели в выбранном режиме; возвращает сразу.
-func startTunnels(perProxy [][]tunnelTarget, mode string, chain []namedDialer, probeSeconds int) {
-	if probeSeconds <= 0 {
-		probeSeconds = 30
+// buildTargets: по одному target на сервер; прокси из конфига регистрируются
+// на каждом frps.
+func buildTargets(env *tunnelEnv, servers []frpsServer) []tunnelTarget {
+	var res []tunnelTarget
+	for _, s := range servers {
+		s := s
+		addr := net.JoinHostPort(s.host, fmt.Sprint(s.port))
+		t := tunnelTarget{label: s.label, addr: addr}
+		if s.protocol == protoSSH {
+			c := *env.cfg
+			c.ServerAddr, c.ServerPort = s.host, s.port
+			if s.token != "" {
+				c.Auth.Token = s.token
+				if c.Auth.Method == "" {
+					c.Auth.Method = v1.AuthMethodToken
+				}
+			}
+			params := config.ParseFRPCConfigToGoSSHParam(&c, env.proxyCfgs, env.visitorCfgs)
+			t.open = func() (tunnelSession, error) { return establishSSHServer(s.label, params, env.chain) }
+			t.probe = cachedProbe(func() bool { return probeSSHServer(addr, env.chain) }, env.probeTTL)
+		} else {
+			t.open = func() (tunnelSession, error) { return establishNative(env.nativeLoad, s, env.chain) }
+			t.probe = cachedProbe(func() bool { return probeNative(env.nativeLoad, s, env.chain) }, env.probeTTL)
+		}
+		res = append(res, t)
 	}
+	return res
+}
+
+// startTunnels запускает туннели в выбранном режиме; возвращает сразу.
+func startTunnels(targets []tunnelTarget, mode string, probeSeconds int) {
 	e := &tunnelEngine{
-		establish: func(t tunnelTarget) (tunnelSession, error) { return establishViaChain(t, chain) },
-		probe: cachedProbe(func(t tunnelTarget) bool { return probeViaChain(t, chain) },
-			time.Duration(probeSeconds)*time.Second/2),
 		tm: engineTimings{
 			retryDelay:    10 * time.Second,
 			reconnectWait: 2 * time.Second,
@@ -364,27 +440,20 @@ func startTunnels(perProxy [][]tunnelTarget, mode string, chain []namedDialer, p
 		logf: log.Printf,
 	}
 	stop := make(chan struct{}) // не закрывается: туннели живут до конца процесса
-	log.Printf("серверы frps: режим %q, приоритет: %s", mode, targetsSummary(perProxy))
-	for _, targets := range perProxy {
-		targets := targets
-		switch mode {
-		case serverModeAll:
-			for _, t := range targets {
-				go e.runAll(stop, t)
-			}
-		default:
-			go e.runPriority(stop, targets, mode == serverModePrimary)
+	log.Printf("серверы frps: режим %q, приоритет: %s", mode, targetsSummary(targets))
+	if mode == serverModeAll {
+		for _, t := range targets {
+			go e.runAll(stop, t)
 		}
+		return
 	}
+	go e.runPriority(stop, targets, mode == serverModePrimary)
 }
 
-func targetsSummary(perProxy [][]tunnelTarget) string {
-	if len(perProxy) == 0 {
-		return "(нет прокси)"
-	}
+func targetsSummary(targets []tunnelTarget) string {
 	var names []string
-	for _, t := range perProxy[0] {
-		names = append(names, t.param.ServerAddr)
+	for _, t := range targets {
+		names = append(names, t.addr)
 	}
 	return strings.Join(names, " → ")
 }

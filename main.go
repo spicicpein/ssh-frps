@@ -242,6 +242,7 @@ type winsshExtra struct {
 	// "failover" (один, по кругу при обрыве), "primary" (как failover, но с
 	// возвратом на основной).
 	ServerMode          string          `toml:"serverMode"`
+	ServerProtocol      string          `toml:"serverProtocol"` // ssh (по умолчанию) | tcp | kcp | quic | websocket | wss
 	Servers             []frpsServerCfg `toml:"servers"`
 	PrimaryCheckSeconds int             `toml:"primaryCheckSeconds"`
 
@@ -562,9 +563,19 @@ func runApp() {
 
 	dialChain := buildDialerChain(extra)
 
-	servers := listServers(cfg.ServerAddr, cfg.ServerPort, extra.Servers)
+	servers := listServers(cfg.ServerAddr, cfg.ServerPort, extra.ServerProtocol, extra.Servers)
 	mode := normalizeServerMode(extra.ServerMode, len(servers) > 1)
-	startTunnels(buildTargets(cfg, proxyCfgs, visitorCfgs, servers), mode, dialChain, extra.PrimaryCheckSeconds)
+	probeSeconds := extra.PrimaryCheckSeconds
+	if probeSeconds <= 0 {
+		probeSeconds = 30
+	}
+	env := &tunnelEnv{
+		cfg: cfg, proxyCfgs: proxyCfgs, visitorCfgs: visitorCfgs,
+		nativeLoad: newNativeLoader(configFileName),
+		chain:      dialChain,
+		probeTTL:   time.Duration(probeSeconds) * time.Second / 2,
+	}
+	startTunnels(buildTargets(env, servers), mode, probeSeconds)
 
 	if port := egressSocksPort(extra); port != 0 {
 		go startEgressSocksServer(port, extra.EgressSocksAuth, extra.EgressSocksUser, extra.EgressSocksPass)

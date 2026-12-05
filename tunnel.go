@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/url"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -31,6 +32,9 @@ import (
 type namedDialer struct {
 	name string
 	dial func(target string) (net.Conn, error)
+	// proxyURL — тот же способ в виде URL для нативного клиента frp
+	// (http://user:pass@host:port или socks5://...); "" = подключение напрямую.
+	proxyURL string
 }
 
 func directDialer() namedDialer {
@@ -50,13 +54,18 @@ func proxyDialer(p connectProxyCfg) namedDialer {
 	typeLower := strings.ToLower(strings.TrimSpace(p.Type))
 	name := fmt.Sprintf("%s-прокси %s", strings.ToUpper(typeLower), p.Addr)
 
+	pu := url.URL{Scheme: typeLower, Host: p.Addr}
+	if user != "" || pass != "" {
+		pu.User = url.UserPassword(user, pass)
+	}
+
 	switch typeLower {
 	case "socks5":
-		return namedDialer{name: name, dial: func(target string) (net.Conn, error) {
+		return namedDialer{name: name, proxyURL: pu.String(), dial: func(target string) (net.Conn, error) {
 			return dialViaSOCKS5(p.Addr, target, user, pass)
 		}}
 	case "http":
-		return namedDialer{name: name, dial: func(target string) (net.Conn, error) {
+		return namedDialer{name: name, proxyURL: pu.String(), dial: func(target string) (net.Conn, error) {
 			return dialViaHTTPProxy(p.Addr, target, user, pass)
 		}}
 	default:

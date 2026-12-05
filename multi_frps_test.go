@@ -7,8 +7,6 @@ import (
 	"time"
 
 	toml "github.com/pelletier/go-toml/v2"
-
-	"github.com/gofrp/tiny-frpc/pkg/config"
 )
 
 // ── фейковые frps ────────────────────────────────────────────────────────
@@ -47,10 +45,9 @@ func newFakeNet(up ...string) *fakeNet {
 	return n
 }
 func (n *fakeNet) setUp(a string, v bool) { n.mu.Lock(); n.up[a] = v; n.mu.Unlock() }
-func (n *fakeNet) establish(t tunnelTarget) (tunnelSession, error) {
+func (n *fakeNet) open(a string) (tunnelSession, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	a := t.param.ServerAddr
 	if !n.up[a] {
 		return nil, errors.New("down")
 	}
@@ -59,10 +56,24 @@ func (n *fakeNet) establish(t tunnelTarget) (tunnelSession, error) {
 	n.events = append(n.events, "up:"+a)
 	return s, nil
 }
-func (n *fakeNet) probe(t tunnelTarget) bool {
+func (n *fakeNet) alive(a string) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.up[t.param.ServerAddr]
+	return n.up[a]
+}
+
+// targets — цели движка поверх фейковой сети (по одной на адрес).
+func (n *fakeNet) targets(addrs ...string) []tunnelTarget {
+	var ts []tunnelTarget
+	for _, a := range addrs {
+		a := a
+		ts = append(ts, tunnelTarget{
+			label: a, addr: a,
+			open:  func() (tunnelSession, error) { return n.open(a) },
+			probe: func() bool { return n.alive(a) },
+		})
+	}
+	return ts
 }
 
 // active — адреса, где сейчас есть живая (не закрытая, не убитая) сессия.
@@ -91,20 +102,10 @@ func (n *fakeNet) last(a string) *fakeSession {
 	return ss[len(ss)-1]
 }
 
-func targetsFor(addrs ...string) []tunnelTarget {
-	var ts []tunnelTarget
-	for _, a := range addrs {
-		ts = append(ts, tunnelTarget{label: a, param: config.GoSSHParam{ServerAddr: a, LocalAddr: "127.0.0.1:22"}})
-	}
-	return ts
-}
-
-func newEngine(n *fakeNet) *tunnelEngine {
+func newEngine() *tunnelEngine {
 	return &tunnelEngine{
-		establish: n.establish,
-		probe:     n.probe,
-		tm:        engineTimings{retryDelay: 20 * time.Millisecond, reconnectWait: 5 * time.Millisecond, probeInterval: 10 * time.Millisecond},
-		logf:      func(string, ...any) {},
+		tm:   engineTimings{retryDelay: 20 * time.Millisecond, reconnectWait: 5 * time.Millisecond, probeInterval: 10 * time.Millisecond},
+		logf: func(string, ...any) {},
 	}
 }
 
@@ -131,10 +132,10 @@ func only(n *fakeNet, addr string) func() bool {
 
 func TestFailoverStartsAtPrimaryAndRotatesOnDrop(t *testing.T) {
 	n := newFakeNet("A", "B", "C")
-	e := newEngine(n)
+	e := newEngine()
 	stop := make(chan struct{})
 	defer close(stop)
-	go e.runPriority(stop, targetsFor("A", "B", "C"), false)
+	go e.runPriority(stop, n.targets("A", "B", "C"), false)
 
 	waitFor(t, "подключился к A", only(n, "A"))
 	n.last("A").kill()
@@ -147,10 +148,10 @@ func TestFailoverStartsAtPrimaryAndRotatesOnDrop(t *testing.T) {
 
 func TestFailoverSkipsDeadServersAndStaysOnBackup(t *testing.T) {
 	n := newFakeNet("B", "C") // A лежит
-	e := newEngine(n)
+	e := newEngine()
 	stop := make(chan struct{})
 	defer close(stop)
-	go e.runPriority(stop, targetsFor("A", "B", "C"), false)
+	go e.runPriority(stop, n.targets("A", "B", "C"), false)
 
 	waitFor(t, "A лежит — подключился к B", only(n, "B"))
 	// A поднялся — failover НЕ возвращается на него сам
@@ -163,10 +164,10 @@ func TestFailoverSkipsDeadServersAndStaysOnBackup(t *testing.T) {
 
 func TestFailoverAllDownThenRecovers(t *testing.T) {
 	n := newFakeNet() // все лежат
-	e := newEngine(n)
+	e := newEngine()
 	stop := make(chan struct{})
 	defer close(stop)
-	go e.runPriority(stop, targetsFor("A", "B"), false)
+	go e.runPriority(stop, n.targets("A", "B"), false)
 
 	time.Sleep(80 * time.Millisecond)
 	if len(n.active()) != 0 {
@@ -178,10 +179,10 @@ func TestFailoverAllDownThenRecovers(t *testing.T) {
 
 func TestPrimaryReturnsToMainMakeBeforeBreak(t *testing.T) {
 	n := newFakeNet("B") // основной A лежит
-	e := newEngine(n)
+	e := newEngine()
 	stop := make(chan struct{})
 	defer close(stop)
-	go e.runPriority(stop, targetsFor("A", "B"), true)
+	go e.runPriority(stop, n.targets("A", "B"), true)
 
 	waitFor(t, "подключился к резервному B", only(n, "B"))
 	bSess := n.last("B")
@@ -204,15 +205,16 @@ func TestPrimaryReturnsToMainMakeBeforeBreak(t *testing.T) {
 func TestPrimaryNeedsTwoStableProbes(t *testing.T) {
 	n := newFakeNet("B")
 	flaky := 0
-	e := newEngine(n)
-	e.probe = func(tt tunnelTarget) bool { // чередование ok/fail — не стабильно
+	e := newEngine()
+	ts := n.targets("A", "B")
+	ts[0].probe = func() bool { // чередование ok/fail — не стабильно
 		flaky++
 		n.setUp("A", flaky%2 == 0)
-		return n.probe(tt)
+		return n.alive("A")
 	}
 	stop := make(chan struct{})
 	defer close(stop)
-	go e.runPriority(stop, targetsFor("A", "B"), true)
+	go e.runPriority(stop, ts, true)
 
 	waitFor(t, "на B", only(n, "B"))
 	time.Sleep(150 * time.Millisecond)
@@ -223,10 +225,10 @@ func TestPrimaryNeedsTwoStableProbes(t *testing.T) {
 
 func TestPrimaryDropOnBackupTriesMainFirst(t *testing.T) {
 	n := newFakeNet("B", "C")
-	e := newEngine(n)
+	e := newEngine()
 	stop := make(chan struct{})
 	defer close(stop)
-	go e.runPriority(stop, targetsFor("A", "B", "C"), true)
+	go e.runPriority(stop, n.targets("A", "B", "C"), true)
 
 	waitFor(t, "на B", only(n, "B"))
 	n.setUp("A", true)
@@ -236,10 +238,10 @@ func TestPrimaryDropOnBackupTriesMainFirst(t *testing.T) {
 
 func TestAllModeKeepsEveryServerAndReconnects(t *testing.T) {
 	n := newFakeNet("A", "B")
-	e := newEngine(n)
+	e := newEngine()
 	stop := make(chan struct{})
 	defer close(stop)
-	for _, tg := range targetsFor("A", "B") {
+	for _, tg := range n.targets("A", "B") {
 		go e.runAll(stop, tg)
 	}
 	waitFor(t, "оба подключены", func() bool { a := n.active(); return a["A"] == 1 && a["B"] == 1 })
@@ -252,10 +254,10 @@ func TestAllModeKeepsEveryServerAndReconnects(t *testing.T) {
 
 func TestAllModeRetriesDownServer(t *testing.T) {
 	n := newFakeNet("A")
-	e := newEngine(n)
+	e := newEngine()
 	stop := make(chan struct{})
 	defer close(stop)
-	for _, tg := range targetsFor("A", "B") {
+	for _, tg := range n.targets("A", "B") {
 		go e.runAll(stop, tg)
 	}
 	waitFor(t, "A подключён", func() bool { return n.active()["A"] == 1 })
@@ -265,10 +267,10 @@ func TestAllModeRetriesDownServer(t *testing.T) {
 
 func TestStopClosesSession(t *testing.T) {
 	n := newFakeNet("A")
-	e := newEngine(n)
+	e := newEngine()
 	stop := make(chan struct{})
 	done := make(chan struct{})
-	go func() { e.runPriority(stop, targetsFor("A"), true); close(done) }()
+	go func() { e.runPriority(stop, n.targets("A"), true); close(done) }()
 	waitFor(t, "на A", only(n, "A"))
 	close(stop)
 	select {
@@ -282,17 +284,22 @@ func TestStopClosesSession(t *testing.T) {
 }
 
 func TestListServersAndMode(t *testing.T) {
-	s := listServers("main.example", 2200, []frpsServerCfg{
+	s := listServers("main.example", 2200, "kcp", []frpsServerCfg{
 		{Addr: "b.example", Token: "tb"},
 		{Addr: ""}, // пропускается
-		{Name: "c", Addr: "c.example", Port: 443},
+		{Name: "c", Addr: "c.example", Port: 443, Protocol: "QUIC"},
+		{Addr: "d.example", Protocol: "мусор"},
 	})
-	if len(s) != 3 || s[1].port != 2200 || s[1].token != "tb" || s[2].port != 443 {
+	if len(s) != 4 || s[0].protocol != protoKCP || s[1].protocol != protoSSH || s[1].port != 2200 || s[1].token != "tb" ||
+		s[2].port != 443 || s[2].protocol != protoQUIC || s[3].protocol != protoSSH {
 		t.Fatalf("неожиданный список: %+v", s)
 	}
 	if normalizeServerMode("", false) != serverModeAll || normalizeServerMode("", true) != serverModeFailover ||
 		normalizeServerMode("PRIMARY", true) != serverModePrimary || normalizeServerMode("мусор", true) != serverModeFailover {
 		t.Fatal("normalizeServerMode")
+	}
+	if isUDPProtocol(protoTCP) || !isUDPProtocol(protoKCP) || !isUDPProtocol(protoQUIC) || isUDPProtocol(protoWSS) {
+		t.Fatal("isUDPProtocol")
 	}
 }
 
@@ -301,6 +308,7 @@ func TestExtraServersTomlParsing(t *testing.T) {
 serverAddr = "main.example"
 serverPort = 2200
 serverMode = "primary"
+serverProtocol = "kcp"
 primaryCheckSeconds = 45
 
 [[servers]]
@@ -308,6 +316,7 @@ name = "vps-b"
 addr = "b.example"
 port = 443
 token = "tb"
+protocol = "quic"
 
 [[servers]]
 addr = "c.example"
@@ -316,10 +325,10 @@ addr = "c.example"
 	if err := toml.Unmarshal([]byte(doc), &e); err != nil {
 		t.Fatal(err)
 	}
-	if e.ServerMode != "primary" || e.PrimaryCheckSeconds != 45 || len(e.Servers) != 2 {
+	if e.ServerMode != "primary" || e.ServerProtocol != "kcp" || e.PrimaryCheckSeconds != 45 || len(e.Servers) != 2 {
 		t.Fatalf("разбор: %+v", e)
 	}
-	if e.Servers[0].Name != "vps-b" || e.Servers[0].Port != 443 || e.Servers[0].Token != "tb" || e.Servers[1].Addr != "c.example" {
+	if e.Servers[0].Name != "vps-b" || e.Servers[0].Port != 443 || e.Servers[0].Token != "tb" || e.Servers[0].Protocol != "quic" || e.Servers[1].Addr != "c.example" {
 		t.Fatalf("серверы: %+v", e.Servers)
 	}
 }

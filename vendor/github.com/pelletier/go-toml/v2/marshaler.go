@@ -51,12 +51,11 @@ type Encoder struct {
 	w io.Writer
 
 	// global settings
-	tablesInline         bool
-	arraysMultiline      bool
-	indentSymbol         string
-	indentTables         bool
-	marshalJSONNumbers   bool
-	omitEmptySuperTables bool
+	tablesInline       bool
+	arraysMultiline    bool
+	indentSymbol       string
+	indentTables       bool
+	marshalJSONNumbers bool
 
 	// toggles the unstable.Marshaler interface
 	marshalerInterface bool
@@ -118,29 +117,6 @@ func (enc *Encoder) SetMarshalJSONNumbers(indent bool) *Encoder {
 	return enc
 }
 
-// SetOmitEmptySuperTables removes the header of tables that do not directly
-// contain any key-value. Emitting a sub-table implicitly defines all its
-// parent tables, so such "super-table" headers are not needed for the
-// document to be valid TOML. For example, instead of:
-//
-//	[a]
-//	[a.b]
-//	[a.b.c]
-//	key = 'value'
-//
-// the encoder emits:
-//
-//	[a.b.c]
-//	key = 'value'
-//
-// Tables with no content at all keep their header: it is their only
-// definition in the document. Tables annotated with a comment tag also keep
-// their header, so the comment has a line to attach to.
-func (enc *Encoder) SetOmitEmptySuperTables(omit bool) *Encoder {
-	enc.omitEmptySuperTables = omit
-	return enc
-}
-
 // EnableMarshalerInterface enables the unstable.Marshaler interface.
 //
 // With this feature enabled, types implementing the unstable.Marshaler
@@ -186,8 +162,7 @@ func (enc *Encoder) EnableMarshalerInterface() *Encoder {
 //
 // Keys in key-values always have one part.
 //
-// Intermediate tables are always printed, unless SetOmitEmptySuperTables is
-// enabled.
+// Intermediate tables are always printed.
 //
 // By default, strings are encoded as literal string, unless they contain
 // either a newline character or a single quote. In that case they are emitted
@@ -603,11 +578,6 @@ func (e *encoderState) classifyRaw(b []byte) (rawShape, []byte) {
 func (e *encoderState) resolveMarshalerEntries(entries []entry) error {
 	for i := range entries {
 		ent := &entries[i]
-		if ent.options.rawShape != shapeUnknown {
-			// Already classified: SetOmitEmptySuperTables resolves the
-			// entries early to route them by shape.
-			continue
-		}
 		v, ok := resolve(ent.value)
 		if !ok || encPropsForType(v.Type()).marshaler == 0 {
 			continue
@@ -662,12 +632,7 @@ func (e *encoderState) encodeTable(v reflect.Value, commented bool, indent int) 
 	if err != nil {
 		return err
 	}
-	return e.encodeTableEntries(entries, commented, indent)
-}
 
-// encodeTableEntries writes the given table entries at the given key path,
-// and returns them to the pool.
-func (e *encoderState) encodeTableEntries(entries []entry, commented bool, indent int) error {
 	// Marshaler routing is hoisted behind a single local flag. When the (opt-in)
 	// interface is off, mOn is false and both passes run the exact baseline
 	// code, so the default Marshal path keeps its performance.
@@ -757,36 +722,9 @@ func (e *encoderState) encodeTableEntries(entries []entry, commented bool, inden
 		// The value is resolvable: entryIsTable already resolved it.
 		tv, _ := resolve(ent.value)
 
-		subEntries, err := e.collectEntries(tv)
-		if err != nil {
-			return err
-		}
+		e.writeTableHeader(ent.options.comment, entCommented, false, indent)
 
-		subIndent := indent + 1
-		if e.omitEmptySuperTables && ent.options.comment == "" {
-			if mOn {
-				// The check below routes entries by their Marshaler shape,
-				// so classification cannot wait for encodeTableEntries.
-				// resolveMarshalerEntries skips already-classified entries,
-				// making the second call there a no-op.
-				if err := e.resolveMarshalerEntries(subEntries); err != nil {
-					return err
-				}
-			}
-			if e.onlySubTables(subEntries) {
-				// The table has no key-value of its own and at least one
-				// sub-table: emitting the sub-tables implicitly defines it,
-				// so its header can be omitted. Its children take its place
-				// in the indentation hierarchy.
-				subIndent = indent
-			} else {
-				e.writeTableHeader(ent.options.comment, entCommented, false, indent)
-			}
-		} else {
-			e.writeTableHeader(ent.options.comment, entCommented, false, indent)
-		}
-
-		err = e.encodeTableEntries(subEntries, entCommented, subIndent)
+		err := e.encodeTable(tv, entCommented, indent+1)
 		if err != nil {
 			return err
 		}
@@ -795,31 +733,6 @@ func (e *encoderState) encodeTableEntries(entries []entry, commented bool, inden
 
 	e.putEntries(entries)
 	return nil
-}
-
-// onlySubTables reports whether the entries contain at least one sub-table
-// and nothing else. A table made only of sub-tables is a "super-table": every
-// one of its entries emits a header that implicitly defines it, so its own
-// header carries no information.
-func (e *encoderState) onlySubTables(entries []entry) bool {
-	if len(entries) == 0 {
-		return false
-	}
-	for i := range entries {
-		ent := &entries[i]
-		if ent.options.rawShape != shapeUnknown {
-			// Classified unstable.Marshaler entry: only a table-shaped one
-			// that is not forced inline is guaranteed to emit a header.
-			if ent.options.rawShape != shapeTable || e.tablesInline || ent.options.inline {
-				return false
-			}
-			continue
-		}
-		if !e.entryIsTable(ent) {
-			return false
-		}
-	}
-	return true
 }
 
 // encodeMarshalerTable emits a table-shaped unstable.Marshaler entry: the
@@ -1452,66 +1365,6 @@ func isUnquotedKeyByte(c byte) bool {
 	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
 }
 
-// The temporal formatters below (String and time.Format) write their fields
-// blindly, so an out-of-range component would produce a document the parser
-// rejects, or, for a nanosecond >= 1e9 or a zone offset that is not a whole
-// number of minutes, one that silently decodes to a different value. Validate
-// against the ranges the decoder enforces and error instead of emitting
-// invalid or lossy TOML.
-
-func validateLocalDate(d LocalDate) error {
-	if d.Year < 0 || d.Year > 9999 {
-		return fmt.Errorf("toml: cannot encode local date with year %d out of range [0,9999]", d.Year)
-	}
-	if d.Month < 1 || d.Month > 12 {
-		return fmt.Errorf("toml: cannot encode local date with month %d out of range [1,12]", d.Month)
-	}
-	if maxDay := daysIn(d.Month, d.Year); d.Day < 1 || d.Day > maxDay {
-		return fmt.Errorf("toml: cannot encode local date %04d-%02d-%02d with day out of range [1,%d]", d.Year, d.Month, d.Day, maxDay)
-	}
-	return nil
-}
-
-func validateLocalTime(t LocalTime) error {
-	if t.Hour < 0 || t.Hour > 23 {
-		return fmt.Errorf("toml: cannot encode local time with hour %d out of range [0,23]", t.Hour)
-	}
-	if t.Minute < 0 || t.Minute > 59 {
-		return fmt.Errorf("toml: cannot encode local time with minute %d out of range [0,59]", t.Minute)
-	}
-	if t.Second < 0 || t.Second > 59 {
-		return fmt.Errorf("toml: cannot encode local time with second %d out of range [0,59]", t.Second)
-	}
-	if t.Nanosecond < 0 || t.Nanosecond > 999999999 {
-		return fmt.Errorf("toml: cannot encode local time with nanosecond %d out of range [0,999999999]", t.Nanosecond)
-	}
-	if t.Precision > 9 {
-		return fmt.Errorf("toml: cannot encode local time with precision %d out of range [0,9]", t.Precision)
-	}
-	return nil
-}
-
-func validateLocalDateTime(dt LocalDateTime) error {
-	if err := validateLocalDate(dt.LocalDate); err != nil {
-		return err
-	}
-	return validateLocalTime(dt.LocalTime)
-}
-
-func validateTime(t time.Time) error {
-	if y := t.Year(); y < 0 || y > 9999 {
-		return fmt.Errorf("toml: cannot encode time.Time with year %d out of range [0,9999]", y)
-	}
-	_, offset := t.Zone()
-	if offset <= -24*3600 || offset >= 24*3600 {
-		return fmt.Errorf("toml: cannot encode time.Time with zone offset %ds out of range [-24h,+24h]", offset)
-	}
-	if offset%60 != 0 {
-		return fmt.Errorf("toml: cannot encode time.Time with zone offset %ds not aligned to a whole minute", offset)
-	}
-	return nil
-}
-
 // appendValue emits a TOML value.
 func (e *encoderState) appendValue(b []byte, v reflect.Value, opts valueOptions, indent int) ([]byte, error) {
 	t := v.Type()
@@ -1519,29 +1372,13 @@ func (e *encoderState) appendValue(b []byte, v reflect.Value, opts valueOptions,
 	// Special types take precedence over their kind.
 	switch t {
 	case timeType:
-		tv := v.Interface().(time.Time)
-		if err := validateTime(tv); err != nil {
-			return nil, err
-		}
-		return tv.AppendFormat(b, "2006-01-02T15:04:05.999999999Z07:00"), nil
+		return v.Interface().(time.Time).AppendFormat(b, "2006-01-02T15:04:05.999999999Z07:00"), nil
 	case localDateType:
-		d := v.Interface().(LocalDate)
-		if err := validateLocalDate(d); err != nil {
-			return nil, err
-		}
-		return append(b, d.String()...), nil
+		return append(b, v.Interface().(LocalDate).String()...), nil
 	case localTimeType:
-		lt := v.Interface().(LocalTime)
-		if err := validateLocalTime(lt); err != nil {
-			return nil, err
-		}
-		return append(b, lt.String()...), nil
+		return append(b, v.Interface().(LocalTime).String()...), nil
 	case localDateTimeType:
-		dt := v.Interface().(LocalDateTime)
-		if err := validateLocalDateTime(dt); err != nil {
-			return nil, err
-		}
-		return append(b, dt.String()...), nil
+		return append(b, v.Interface().(LocalDateTime).String()...), nil
 	case jsonNumberType:
 		if e.marshalJSONNumbers {
 			return appendJSONNumber(b, v.Interface().(json.Number))
@@ -1560,7 +1397,9 @@ func (e *encoderState) appendValue(b []byte, v reflect.Value, opts valueOptions,
 
 	switch encPropsForType(t).text {
 	case 1:
-		return e.appendTextMarshaler(b, v.Interface().(encoding.TextMarshaler))
+		if t.Kind() != reflect.String {
+			return e.appendTextMarshaler(b, v.Interface().(encoding.TextMarshaler))
+		}
 	case 2:
 		if v.CanAddr() {
 			return e.appendTextMarshaler(b, v.Addr().Interface().(encoding.TextMarshaler))
@@ -1786,7 +1625,7 @@ func appendBasicString(b []byte, s string) []byte {
 			r, size := utf8.DecodeRuneInString(s[i:])
 			if r == utf8.RuneError && size == 1 {
 				// Replace invalid bytes by the replacement character.
-				b = append(b, `\uFFFD`...)
+				b = append(b, fmt.Sprintf("\\u%04X", c)...)
 				i++
 				continue
 			}
@@ -1842,8 +1681,7 @@ func appendMultilineString(b []byte, s string) []byte {
 		default:
 			r, size := utf8.DecodeRuneInString(s[i:])
 			if r == utf8.RuneError && size == 1 {
-				// Replace invalid bytes by the replacement character.
-				b = append(b, `\uFFFD`...)
+				b = append(b, fmt.Sprintf("\\u%04X", c)...)
 				i++
 				continue
 			}

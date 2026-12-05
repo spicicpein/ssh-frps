@@ -1,18 +1,10 @@
-ASM := \
-	internal/alg/hash/hash_avx512/impl_amd64.s \
-	internal/alg/hash/hash_avx2/impl_amd64.s \
-	internal/alg/compress/compress_avx512/impl_amd64.s \
-	internal/alg/compress/compress_sse41/impl_amd64.s \
-	internal/alg/hash/hash_sve2/impl_arm64.s \
-	internal/alg/hash/hash_neon/impl_arm64.s
+asm: internal/alg/hash/hash_avx2/impl_amd64.s internal/alg/compress/compress_sse41/impl_amd64.s
 
-asm: $(ASM)
+internal/alg/hash/hash_avx2/impl_amd64.s: avo/avx2/*.go
+	( cd avo; go run ./avx2 ) > internal/alg/hash/hash_avx2/impl_amd64.s
 
-internal/alg/%/impl_amd64.s: _asm/%/*.go
-	( cd _asm; go run ./$* ) > $@
-
-internal/alg/%/impl_arm64.s: _asm/%/*.go
-	( cd _asm; go run ./$* ) > $@
+internal/alg/compress/compress_sse41/impl_amd64.s: avo/sse41/*.go
+	( cd avo; go run ./sse41 ) > internal/alg/compress/compress_sse41/impl_amd64.s
 
 .PHONY: fmt
 fmt:
@@ -20,7 +12,8 @@ fmt:
 
 .PHONY: clean
 clean:
-	rm -f $(ASM)
+	rm -f internal/alg/hash/hash_avx2/impl_amd64.s
+	rm -f internal/alg/compress/compress_sse41/impl_amd64.s
 
 .PHONY: test
 test:

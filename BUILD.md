@@ -53,3 +53,32 @@ winpty-agent.exe:  9add1a61155ec47cf6f347faf776b746eebbde1dc9360d81b8a909da34650
 CGO_ENABLED=0 go test -mod=vendor ./...        # логика, тесты с curl
 GOOS=windows go vet -mod=vendor .              # статическая проверка под Windows
 ```
+
+## Зависимости нативных транспортов (frp 0.55.1)
+
+Для KCP/QUIC/WebSocket используется официальный клиент `github.com/fatedier/frp
+v0.55.1` как библиотека. Среда сборки без доступа к `proxy.golang.org`, поэтому
+в `go.mod` модули `golang.org/x/*`, `google.golang.org/*`, `k8s.io/*` и др.
+заменены (`replace`) на их зеркала на GitHub с теми же версиями, а два модуля
+лежат в `third_party/`:
+
+- `third_party/yamux` — форк yamux (тег v0.2.0 из fatedier/yamux): закреплённый в
+  frp 0.55.1 коммит удалён из репозитория; формат кадров yamux стандартный,
+  совместимость подтверждена тестами против настоящего frps 0.55.1.
+- `third_party/grpc-stub` — пустая заглушка `google.golang.org/grpc` (на неё
+  ссылается только go.mod старой зависимости).
+
+Исходники всех зависимостей лежат в `vendor/`, при обычной сборке сеть не нужна.
+**Пересоздавать `vendor/` командой `go mod vendor` нужно осторожно:** она
+перезапишет пропатченный `vendor/github.com/iamacarpet/go-winpty` (см. выше) —
+после неё верните его из git.
+
+## Сквозные тесты против настоящего frps
+
+```bash
+# официальный frps 0.55.1: https://github.com/fatedier/frp/releases/tag/v0.55.1
+FRPS_BIN=/путь/к/frps go test -count=1 -run E2E -v .
+```
+Проверяются ssh, tcp, websocket, kcp, quic и режим primary на двух серверах
+(падение основного, переключение на резервный, возврат). Без `FRPS_BIN` эти
+тесты пропускаются.

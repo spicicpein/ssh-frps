@@ -110,7 +110,7 @@ DATA counter<>+48(SB)/8, $0x0000000000000006
 DATA counter<>+56(SB)/8, $0x0000000000000007
 GLOBL counter<>(SB), RODATA|NOPTR, $64
 
-// func HashF(input *[8192]byte, length uint64, counter uint64, flags uint32, key *[8]uint32, out *[64]uint32, chain *[8]uint32)
+// func HashF(input *[8192]byte, length uint64, counter uint64, flags uint32, key *[8]uint32, out *[32]uint32, chain *[8]uint32)
 // Requires: AVX, AVX2
 TEXT ·HashF(SB), $688-56
 	MOVQ input+0(FP), AX
@@ -123,7 +123,9 @@ TEXT ·HashF(SB), $688-56
 
 	// Allocate local space and align it
 	LEAQ 31(SP), R11
-	ANDQ $-32, R11
+	MOVQ $0x000000000000001f, R9
+	NOTQ R9
+	ANDQ R9, R11
 
 	// Skip if the length is zero
 	XORQ  R9, R9
@@ -139,510 +141,9 @@ TEXT ·HashF(SB), $688-56
 	ANDQ $0x000003c0, R10
 
 skip_compute:
-	// Two chunks or fewer do not need all eight lanes
-	CMPQ R9, $0x02
-	JAE  eight_lane
-
-	// Build row 3 for the first, middle, and last block of a chunk
-	LEAQ    (DX), CX
-	MOVL    CX, (R11)
-	SHRQ    $0x20, CX
-	MOVL    CX, 4(R11)
-	MOVL    $0x00000040, 8(R11)
-	LEAQ    1(DX), CX
-	MOVL    CX, 16(R11)
-	SHRQ    $0x20, CX
-	MOVL    CX, 20(R11)
-	MOVL    $0x00000040, 24(R11)
-	VMOVDQU (R11), Y12
-	VMOVDQU Y12, 32(R11)
-	VMOVDQU Y12, 64(R11)
-	MOVL    BX, CX
-	ORL     $0x01, CX
-	MOVL    CX, 12(R11)
-	MOVL    CX, 28(R11)
-	MOVL    BX, 44(R11)
-	MOVL    BX, 60(R11)
-	MOVL    BX, CX
-	ORL     $0x02, CX
-	MOVL    CX, 76(R11)
-	MOVL    CX, 92(R11)
-
-	// Load the rotate tables and the key
-	VMOVDQU        rot16_shuf<>+0(SB), Y13
-	VMOVDQU        rot8_shuf<>+0(SB), Y14
-	VBROADCASTI128 (SI), Y0
-	VBROADCASTI128 16(SI), Y1
-	XORQ           CX, CX
-	LEAQ           (R11), DX
-
-mix_loop:
-	// Include end flags if last block
-	CMPQ CX, $0x000003c0
-	JNE  mix_flags_done
-	LEAQ 64(R11), DX
-
-mix_flags_done:
-	// Load and group the message words of both chunks
-	VMOVDQU     (AX)(CX*1), X4
-	VINSERTI128 $0x01, 1024(AX)(CX*1), Y4, Y4
-	VMOVDQU     16(AX)(CX*1), X5
-	VINSERTI128 $0x01, 1040(AX)(CX*1), Y5, Y5
-	VMOVDQU     32(AX)(CX*1), X6
-	VINSERTI128 $0x01, 1056(AX)(CX*1), Y6, Y6
-	VMOVDQU     48(AX)(CX*1), X7
-	VINSERTI128 $0x01, 1072(AX)(CX*1), Y7, Y7
-
-	// Build rows 2 and 3 from the IV, counters, and flags
-	VBROADCASTI128 iv<>+0(SB), Y2
-	VMOVDQU        (DX), Y3
-
-	// Save the chaining value before the partial chunk boundary
-	CMPQ    CX, R10
-	JNE     mix_chain_done
-	VMOVDQU Y0, 96(R11)
-	VMOVDQU Y1, 128(R11)
-	MOVQ    R9, DX
-	SHLQ    $0x04, DX
-	MOVL    96(R11)(DX*1), BX
-	MOVL    BX, (R8)
-	MOVL    128(R11)(DX*1), BX
-	MOVL    BX, 16(R8)
-	MOVL    100(R11)(DX*1), BX
-	MOVL    BX, 4(R8)
-	MOVL    132(R11)(DX*1), BX
-	MOVL    BX, 20(R8)
-	MOVL    104(R11)(DX*1), BX
-	MOVL    BX, 8(R8)
-	MOVL    136(R11)(DX*1), BX
-	MOVL    BX, 24(R8)
-	MOVL    108(R11)(DX*1), BX
-	MOVL    BX, 12(R8)
-	MOVL    140(R11)(DX*1), BX
-	MOVL    BX, 28(R8)
-
-mix_chain_done:
-	// Round 1
-	VSHUFPS $0x88, Y5, Y4, Y8
-	VSHUFPS $0xdd, Y5, Y4, Y9
-	VSHUFPS $0x88, Y7, Y6, Y10
-	VSHUFPS $0x93, Y10, Y10, Y10
-	VSHUFPS $0xdd, Y7, Y6, Y11
-	VSHUFPS $0x93, Y11, Y11, Y11
-	VPADDD  Y8, Y0, Y0
-	VPADDD  Y1, Y0, Y0
-	VPXOR   Y0, Y3, Y3
-	VPSHUFB Y13, Y3, Y3
-	VPADDD  Y3, Y2, Y2
-	VPXOR   Y2, Y1, Y1
-	VPSRLD  $0x0c, Y1, Y12
-	VPSLLD  $0x14, Y1, Y1
-	VPOR    Y12, Y1, Y1
-	VPADDD  Y9, Y0, Y0
-	VPADDD  Y1, Y0, Y0
-	VPXOR   Y0, Y3, Y3
-	VPSHUFB Y14, Y3, Y3
-	VPADDD  Y3, Y2, Y2
-	VPXOR   Y2, Y1, Y1
-	VPSRLD  $0x07, Y1, Y12
-	VPSLLD  $0x19, Y1, Y1
-	VPOR    Y12, Y1, Y1
-	VPSHUFD $0x93, Y0, Y0
-	VPSHUFD $0x4e, Y3, Y3
-	VPSHUFD $0x39, Y2, Y2
-	VPADDD  Y10, Y0, Y0
-	VPADDD  Y1, Y0, Y0
-	VPXOR   Y0, Y3, Y3
-	VPSHUFB Y13, Y3, Y3
-	VPADDD  Y3, Y2, Y2
-	VPXOR   Y2, Y1, Y1
-	VPSRLD  $0x0c, Y1, Y12
-	VPSLLD  $0x14, Y1, Y1
-	VPOR    Y12, Y1, Y1
-	VPADDD  Y11, Y0, Y0
-	VPADDD  Y1, Y0, Y0
-	VPXOR   Y0, Y3, Y3
-	VPSHUFB Y14, Y3, Y3
-	VPADDD  Y3, Y2, Y2
-	VPXOR   Y2, Y1, Y1
-	VPSRLD  $0x07, Y1, Y12
-	VPSLLD  $0x19, Y1, Y1
-	VPOR    Y12, Y1, Y1
-	VPSHUFD $0x39, Y0, Y0
-	VPSHUFD $0x4e, Y3, Y3
-	VPSHUFD $0x93, Y2, Y2
-
-	// Round 2
-	VSHUFPS    $0xd6, Y9, Y8, Y4
-	VSHUFPS    $0x39, Y4, Y4, Y4
-	VSHUFPS    $0xfa, Y11, Y10, Y5
-	VPSHUFD    $0x0f, Y8, Y12
-	VPBLENDD   $0x55, Y12, Y5, Y5
-	VPUNPCKLDQ Y9, Y11, Y6
-	VPBLENDD   $0x88, Y10, Y6, Y6
-	VSHUFPS    $0xb4, Y6, Y6, Y6
-	VPUNPCKHDQ Y11, Y9, Y12
-	VPUNPCKLDQ Y12, Y10, Y7
-	VSHUFPS    $0x1e, Y7, Y7, Y7
-	VPADDD     Y4, Y0, Y0
-	VPADDD     Y1, Y0, Y0
-	VPXOR      Y0, Y3, Y3
-	VPSHUFB    Y13, Y3, Y3
-	VPADDD     Y3, Y2, Y2
-	VPXOR      Y2, Y1, Y1
-	VPSRLD     $0x0c, Y1, Y12
-	VPSLLD     $0x14, Y1, Y1
-	VPOR       Y12, Y1, Y1
-	VPADDD     Y5, Y0, Y0
-	VPADDD     Y1, Y0, Y0
-	VPXOR      Y0, Y3, Y3
-	VPSHUFB    Y14, Y3, Y3
-	VPADDD     Y3, Y2, Y2
-	VPXOR      Y2, Y1, Y1
-	VPSRLD     $0x07, Y1, Y12
-	VPSLLD     $0x19, Y1, Y1
-	VPOR       Y12, Y1, Y1
-	VPSHUFD    $0x93, Y0, Y0
-	VPSHUFD    $0x4e, Y3, Y3
-	VPSHUFD    $0x39, Y2, Y2
-	VPADDD     Y6, Y0, Y0
-	VPADDD     Y1, Y0, Y0
-	VPXOR      Y0, Y3, Y3
-	VPSHUFB    Y13, Y3, Y3
-	VPADDD     Y3, Y2, Y2
-	VPXOR      Y2, Y1, Y1
-	VPSRLD     $0x0c, Y1, Y12
-	VPSLLD     $0x14, Y1, Y1
-	VPOR       Y12, Y1, Y1
-	VPADDD     Y7, Y0, Y0
-	VPADDD     Y1, Y0, Y0
-	VPXOR      Y0, Y3, Y3
-	VPSHUFB    Y14, Y3, Y3
-	VPADDD     Y3, Y2, Y2
-	VPXOR      Y2, Y1, Y1
-	VPSRLD     $0x07, Y1, Y12
-	VPSLLD     $0x19, Y1, Y1
-	VPOR       Y12, Y1, Y1
-	VPSHUFD    $0x39, Y0, Y0
-	VPSHUFD    $0x4e, Y3, Y3
-	VPSHUFD    $0x93, Y2, Y2
-
-	// Round 3
-	VSHUFPS    $0xd6, Y5, Y4, Y8
-	VSHUFPS    $0x39, Y8, Y8, Y8
-	VSHUFPS    $0xfa, Y7, Y6, Y9
-	VPSHUFD    $0x0f, Y4, Y12
-	VPBLENDD   $0x55, Y12, Y9, Y9
-	VPUNPCKLDQ Y5, Y7, Y10
-	VPBLENDD   $0x88, Y6, Y10, Y10
-	VSHUFPS    $0xb4, Y10, Y10, Y10
-	VPUNPCKHDQ Y7, Y5, Y12
-	VPUNPCKLDQ Y12, Y6, Y11
-	VSHUFPS    $0x1e, Y11, Y11, Y11
-	VPADDD     Y8, Y0, Y0
-	VPADDD     Y1, Y0, Y0
-	VPXOR      Y0, Y3, Y3
-	VPSHUFB    Y13, Y3, Y3
-	VPADDD     Y3, Y2, Y2
-	VPXOR      Y2, Y1, Y1
-	VPSRLD     $0x0c, Y1, Y12
-	VPSLLD     $0x14, Y1, Y1
-	VPOR       Y12, Y1, Y1
-	VPADDD     Y9, Y0, Y0
-	VPADDD     Y1, Y0, Y0
-	VPXOR      Y0, Y3, Y3
-	VPSHUFB    Y14, Y3, Y3
-	VPADDD     Y3, Y2, Y2
-	VPXOR      Y2, Y1, Y1
-	VPSRLD     $0x07, Y1, Y12
-	VPSLLD     $0x19, Y1, Y1
-	VPOR       Y12, Y1, Y1
-	VPSHUFD    $0x93, Y0, Y0
-	VPSHUFD    $0x4e, Y3, Y3
-	VPSHUFD    $0x39, Y2, Y2
-	VPADDD     Y10, Y0, Y0
-	VPADDD     Y1, Y0, Y0
-	VPXOR      Y0, Y3, Y3
-	VPSHUFB    Y13, Y3, Y3
-	VPADDD     Y3, Y2, Y2
-	VPXOR      Y2, Y1, Y1
-	VPSRLD     $0x0c, Y1, Y12
-	VPSLLD     $0x14, Y1, Y1
-	VPOR       Y12, Y1, Y1
-	VPADDD     Y11, Y0, Y0
-	VPADDD     Y1, Y0, Y0
-	VPXOR      Y0, Y3, Y3
-	VPSHUFB    Y14, Y3, Y3
-	VPADDD     Y3, Y2, Y2
-	VPXOR      Y2, Y1, Y1
-	VPSRLD     $0x07, Y1, Y12
-	VPSLLD     $0x19, Y1, Y1
-	VPOR       Y12, Y1, Y1
-	VPSHUFD    $0x39, Y0, Y0
-	VPSHUFD    $0x4e, Y3, Y3
-	VPSHUFD    $0x93, Y2, Y2
-
-	// Round 4
-	VSHUFPS    $0xd6, Y9, Y8, Y4
-	VSHUFPS    $0x39, Y4, Y4, Y4
-	VSHUFPS    $0xfa, Y11, Y10, Y5
-	VPSHUFD    $0x0f, Y8, Y12
-	VPBLENDD   $0x55, Y12, Y5, Y5
-	VPUNPCKLDQ Y9, Y11, Y6
-	VPBLENDD   $0x88, Y10, Y6, Y6
-	VSHUFPS    $0xb4, Y6, Y6, Y6
-	VPUNPCKHDQ Y11, Y9, Y12
-	VPUNPCKLDQ Y12, Y10, Y7
-	VSHUFPS    $0x1e, Y7, Y7, Y7
-	VPADDD     Y4, Y0, Y0
-	VPADDD     Y1, Y0, Y0
-	VPXOR      Y0, Y3, Y3
-	VPSHUFB    Y13, Y3, Y3
-	VPADDD     Y3, Y2, Y2
-	VPXOR      Y2, Y1, Y1
-	VPSRLD     $0x0c, Y1, Y12
-	VPSLLD     $0x14, Y1, Y1
-	VPOR       Y12, Y1, Y1
-	VPADDD     Y5, Y0, Y0
-	VPADDD     Y1, Y0, Y0
-	VPXOR      Y0, Y3, Y3
-	VPSHUFB    Y14, Y3, Y3
-	VPADDD     Y3, Y2, Y2
-	VPXOR      Y2, Y1, Y1
-	VPSRLD     $0x07, Y1, Y12
-	VPSLLD     $0x19, Y1, Y1
-	VPOR       Y12, Y1, Y1
-	VPSHUFD    $0x93, Y0, Y0
-	VPSHUFD    $0x4e, Y3, Y3
-	VPSHUFD    $0x39, Y2, Y2
-	VPADDD     Y6, Y0, Y0
-	VPADDD     Y1, Y0, Y0
-	VPXOR      Y0, Y3, Y3
-	VPSHUFB    Y13, Y3, Y3
-	VPADDD     Y3, Y2, Y2
-	VPXOR      Y2, Y1, Y1
-	VPSRLD     $0x0c, Y1, Y12
-	VPSLLD     $0x14, Y1, Y1
-	VPOR       Y12, Y1, Y1
-	VPADDD     Y7, Y0, Y0
-	VPADDD     Y1, Y0, Y0
-	VPXOR      Y0, Y3, Y3
-	VPSHUFB    Y14, Y3, Y3
-	VPADDD     Y3, Y2, Y2
-	VPXOR      Y2, Y1, Y1
-	VPSRLD     $0x07, Y1, Y12
-	VPSLLD     $0x19, Y1, Y1
-	VPOR       Y12, Y1, Y1
-	VPSHUFD    $0x39, Y0, Y0
-	VPSHUFD    $0x4e, Y3, Y3
-	VPSHUFD    $0x93, Y2, Y2
-
-	// Round 5
-	VSHUFPS    $0xd6, Y5, Y4, Y8
-	VSHUFPS    $0x39, Y8, Y8, Y8
-	VSHUFPS    $0xfa, Y7, Y6, Y9
-	VPSHUFD    $0x0f, Y4, Y12
-	VPBLENDD   $0x55, Y12, Y9, Y9
-	VPUNPCKLDQ Y5, Y7, Y10
-	VPBLENDD   $0x88, Y6, Y10, Y10
-	VSHUFPS    $0xb4, Y10, Y10, Y10
-	VPUNPCKHDQ Y7, Y5, Y12
-	VPUNPCKLDQ Y12, Y6, Y11
-	VSHUFPS    $0x1e, Y11, Y11, Y11
-	VPADDD     Y8, Y0, Y0
-	VPADDD     Y1, Y0, Y0
-	VPXOR      Y0, Y3, Y3
-	VPSHUFB    Y13, Y3, Y3
-	VPADDD     Y3, Y2, Y2
-	VPXOR      Y2, Y1, Y1
-	VPSRLD     $0x0c, Y1, Y12
-	VPSLLD     $0x14, Y1, Y1
-	VPOR       Y12, Y1, Y1
-	VPADDD     Y9, Y0, Y0
-	VPADDD     Y1, Y0, Y0
-	VPXOR      Y0, Y3, Y3
-	VPSHUFB    Y14, Y3, Y3
-	VPADDD     Y3, Y2, Y2
-	VPXOR      Y2, Y1, Y1
-	VPSRLD     $0x07, Y1, Y12
-	VPSLLD     $0x19, Y1, Y1
-	VPOR       Y12, Y1, Y1
-	VPSHUFD    $0x93, Y0, Y0
-	VPSHUFD    $0x4e, Y3, Y3
-	VPSHUFD    $0x39, Y2, Y2
-	VPADDD     Y10, Y0, Y0
-	VPADDD     Y1, Y0, Y0
-	VPXOR      Y0, Y3, Y3
-	VPSHUFB    Y13, Y3, Y3
-	VPADDD     Y3, Y2, Y2
-	VPXOR      Y2, Y1, Y1
-	VPSRLD     $0x0c, Y1, Y12
-	VPSLLD     $0x14, Y1, Y1
-	VPOR       Y12, Y1, Y1
-	VPADDD     Y11, Y0, Y0
-	VPADDD     Y1, Y0, Y0
-	VPXOR      Y0, Y3, Y3
-	VPSHUFB    Y14, Y3, Y3
-	VPADDD     Y3, Y2, Y2
-	VPXOR      Y2, Y1, Y1
-	VPSRLD     $0x07, Y1, Y12
-	VPSLLD     $0x19, Y1, Y1
-	VPOR       Y12, Y1, Y1
-	VPSHUFD    $0x39, Y0, Y0
-	VPSHUFD    $0x4e, Y3, Y3
-	VPSHUFD    $0x93, Y2, Y2
-
-	// Round 6
-	VSHUFPS    $0xd6, Y9, Y8, Y4
-	VSHUFPS    $0x39, Y4, Y4, Y4
-	VSHUFPS    $0xfa, Y11, Y10, Y5
-	VPSHUFD    $0x0f, Y8, Y12
-	VPBLENDD   $0x55, Y12, Y5, Y5
-	VPUNPCKLDQ Y9, Y11, Y6
-	VPBLENDD   $0x88, Y10, Y6, Y6
-	VSHUFPS    $0xb4, Y6, Y6, Y6
-	VPUNPCKHDQ Y11, Y9, Y12
-	VPUNPCKLDQ Y12, Y10, Y7
-	VSHUFPS    $0x1e, Y7, Y7, Y7
-	VPADDD     Y4, Y0, Y0
-	VPADDD     Y1, Y0, Y0
-	VPXOR      Y0, Y3, Y3
-	VPSHUFB    Y13, Y3, Y3
-	VPADDD     Y3, Y2, Y2
-	VPXOR      Y2, Y1, Y1
-	VPSRLD     $0x0c, Y1, Y12
-	VPSLLD     $0x14, Y1, Y1
-	VPOR       Y12, Y1, Y1
-	VPADDD     Y5, Y0, Y0
-	VPADDD     Y1, Y0, Y0
-	VPXOR      Y0, Y3, Y3
-	VPSHUFB    Y14, Y3, Y3
-	VPADDD     Y3, Y2, Y2
-	VPXOR      Y2, Y1, Y1
-	VPSRLD     $0x07, Y1, Y12
-	VPSLLD     $0x19, Y1, Y1
-	VPOR       Y12, Y1, Y1
-	VPSHUFD    $0x93, Y0, Y0
-	VPSHUFD    $0x4e, Y3, Y3
-	VPSHUFD    $0x39, Y2, Y2
-	VPADDD     Y6, Y0, Y0
-	VPADDD     Y1, Y0, Y0
-	VPXOR      Y0, Y3, Y3
-	VPSHUFB    Y13, Y3, Y3
-	VPADDD     Y3, Y2, Y2
-	VPXOR      Y2, Y1, Y1
-	VPSRLD     $0x0c, Y1, Y12
-	VPSLLD     $0x14, Y1, Y1
-	VPOR       Y12, Y1, Y1
-	VPADDD     Y7, Y0, Y0
-	VPADDD     Y1, Y0, Y0
-	VPXOR      Y0, Y3, Y3
-	VPSHUFB    Y14, Y3, Y3
-	VPADDD     Y3, Y2, Y2
-	VPXOR      Y2, Y1, Y1
-	VPSRLD     $0x07, Y1, Y12
-	VPSLLD     $0x19, Y1, Y1
-	VPOR       Y12, Y1, Y1
-	VPSHUFD    $0x39, Y0, Y0
-	VPSHUFD    $0x4e, Y3, Y3
-	VPSHUFD    $0x93, Y2, Y2
-
-	// Round 7
-	VSHUFPS    $0xd6, Y5, Y4, Y8
-	VSHUFPS    $0x39, Y8, Y8, Y8
-	VSHUFPS    $0xfa, Y7, Y6, Y9
-	VPSHUFD    $0x0f, Y4, Y12
-	VPBLENDD   $0x55, Y12, Y9, Y9
-	VPUNPCKLDQ Y5, Y7, Y10
-	VPBLENDD   $0x88, Y6, Y10, Y10
-	VSHUFPS    $0xb4, Y10, Y10, Y10
-	VPUNPCKHDQ Y7, Y5, Y12
-	VPUNPCKLDQ Y12, Y6, Y11
-	VSHUFPS    $0x1e, Y11, Y11, Y11
-	VPADDD     Y8, Y0, Y0
-	VPADDD     Y1, Y0, Y0
-	VPXOR      Y0, Y3, Y3
-	VPSHUFB    Y13, Y3, Y3
-	VPADDD     Y3, Y2, Y2
-	VPXOR      Y2, Y1, Y1
-	VPSRLD     $0x0c, Y1, Y12
-	VPSLLD     $0x14, Y1, Y1
-	VPOR       Y12, Y1, Y1
-	VPADDD     Y9, Y0, Y0
-	VPADDD     Y1, Y0, Y0
-	VPXOR      Y0, Y3, Y3
-	VPSHUFB    Y14, Y3, Y3
-	VPADDD     Y3, Y2, Y2
-	VPXOR      Y2, Y1, Y1
-	VPSRLD     $0x07, Y1, Y12
-	VPSLLD     $0x19, Y1, Y1
-	VPOR       Y12, Y1, Y1
-	VPSHUFD    $0x93, Y0, Y0
-	VPSHUFD    $0x4e, Y3, Y3
-	VPSHUFD    $0x39, Y2, Y2
-	VPADDD     Y10, Y0, Y0
-	VPADDD     Y1, Y0, Y0
-	VPXOR      Y0, Y3, Y3
-	VPSHUFB    Y13, Y3, Y3
-	VPADDD     Y3, Y2, Y2
-	VPXOR      Y2, Y1, Y1
-	VPSRLD     $0x0c, Y1, Y12
-	VPSLLD     $0x14, Y1, Y1
-	VPOR       Y12, Y1, Y1
-	VPADDD     Y11, Y0, Y0
-	VPADDD     Y1, Y0, Y0
-	VPXOR      Y0, Y3, Y3
-	VPSHUFB    Y14, Y3, Y3
-	VPADDD     Y3, Y2, Y2
-	VPXOR      Y2, Y1, Y1
-	VPSRLD     $0x07, Y1, Y12
-	VPSLLD     $0x19, Y1, Y1
-	VPOR       Y12, Y1, Y1
-	VPSHUFD    $0x39, Y0, Y0
-	VPSHUFD    $0x4e, Y3, Y3
-	VPSHUFD    $0x93, Y2, Y2
-
-	// Compute the chaining values for the next block
-	VPXOR Y2, Y0, Y0
-	VPXOR Y3, Y1, Y1
-
-	// If we have zero complete chunks, we're done
-	CMPQ R9, $0x00
-	JNE  mix_loop_trailer
-	CMPQ R10, CX
-	JEQ  mix_finalize
-
-mix_loop_trailer:
-	// Increment, use the middle-block flags, and loop
-	CMPQ CX, $0x000003c0
-	JEQ  mix_finalize
-	ADDQ $0x40, CX
-	LEAQ 32(R11), DX
-	JMP  mix_loop
-
-mix_finalize:
-	// Transpose the chaining values into the word-major out layout
-	VEXTRACTI128 $0x01, Y0, X12
-	VPUNPCKLDQ   X12, X0, X4
-	VPUNPCKHDQ   X12, X0, X5
-	VMOVQ        X4, (DI)
-	VPEXTRQ      $0x01, X4, 32(DI)
-	VMOVQ        X5, 64(DI)
-	VPEXTRQ      $0x01, X5, 96(DI)
-	VEXTRACTI128 $0x01, Y1, X12
-	VPUNPCKLDQ   X12, X1, X4
-	VPUNPCKHDQ   X12, X1, X5
-	VMOVQ        X4, 128(DI)
-	VPEXTRQ      $0x01, X4, 160(DI)
-	VMOVQ        X5, 192(DI)
-	VPEXTRQ      $0x01, X5, 224(DI)
-	VZEROUPPER
-	RET
-
-eight_lane:
 	// Load some params into the stack (avo improvment?)
-	MOVL BX, 640(R11)
-	MOVQ DX, 648(R11)
+	MOVL BX, 64(SP)
+	MOVQ DX, 72(SP)
 
 	// Load IV into vectors
 	VPBROADCASTD (SI), Y0
@@ -655,9 +156,9 @@ eight_lane:
 	VPBROADCASTD 28(SI), Y7
 
 	// Build and store counter data on the stack
-	VPBROADCASTQ 648(R11), Y8
+	VPBROADCASTQ 72(SP), Y8
 	VPADDQ       counter<>+0(SB), Y8, Y8
-	VPBROADCASTQ 648(R11), Y9
+	VPBROADCASTQ 72(SP), Y9
 	VPADDQ       counter<>+32(SB), Y9, Y9
 	VPUNPCKLDQ   Y9, Y8, Y10
 	VPUNPCKHDQ   Y9, Y8, Y8
@@ -665,18 +166,18 @@ eight_lane:
 	VPUNPCKHDQ   Y8, Y10, Y8
 	VPERMQ       $0xd8, Y9, Y9
 	VPERMQ       $0xd8, Y8, Y8
-	VMOVDQU      Y9, 544(R11)
-	VMOVDQU      Y8, 576(R11)
+	VMOVDQU      Y9, 112(SP)
+	VMOVDQU      Y8, 144(SP)
 
 	// Set up block flags and variables for iteration
 	XORQ CX, CX
-	ORL  $0x01, 640(R11)
+	ORL  $0x01, 64(SP)
 
 loop:
 	// Include end flags if last block
 	CMPQ CX, $0x000003c0
 	JNE  round_setup
-	ORL  $0x02, 640(R11)
+	ORL  $0x02, 64(SP)
 
 round_setup:
 	// Load and transpose message vectors
@@ -688,7 +189,7 @@ round_setup:
 	VMOVDQU     5120(AX)(CX*1), Y13
 	VMOVDQU     6144(AX)(CX*1), Y14
 	VMOVDQU     7168(AX)(CX*1), Y15
-	VMOVDQA     Y0, 512(R11)
+	VMOVDQA     Y0, (R11)
 	VPUNPCKLDQ  Y9, Y8, Y0
 	VPUNPCKHDQ  Y9, Y8, Y8
 	VPUNPCKLDQ  Y11, Y10, Y9
@@ -713,14 +214,14 @@ round_setup:
 	VPERM2I128  $0x31, Y13, Y9, Y9
 	VINSERTI128 $0x01, X12, Y8, Y13
 	VPERM2I128  $0x31, Y12, Y8, Y8
-	VMOVDQU     Y14, (R11)
-	VMOVDQU     Y15, 32(R11)
-	VMOVDQU     Y11, 64(R11)
-	VMOVDQU     Y13, 96(R11)
-	VMOVDQU     Y10, 128(R11)
-	VMOVDQU     Y0, 160(R11)
-	VMOVDQU     Y9, 192(R11)
-	VMOVDQU     Y8, 224(R11)
+	VMOVDQU     Y14, 176(SP)
+	VMOVDQU     Y15, 208(SP)
+	VMOVDQU     Y11, 240(SP)
+	VMOVDQU     Y13, 272(SP)
+	VMOVDQU     Y10, 304(SP)
+	VMOVDQU     Y0, 336(SP)
+	VMOVDQU     Y9, 368(SP)
+	VMOVDQU     Y8, 400(SP)
 	VMOVDQU     32(AX)(CX*1), Y0
 	VMOVDQU     1056(AX)(CX*1), Y8
 	VMOVDQU     2080(AX)(CX*1), Y9
@@ -753,61 +254,61 @@ round_setup:
 	VPERM2I128  $0x31, Y12, Y15, Y12
 	VINSERTI128 $0x01, X11, Y0, Y15
 	VPERM2I128  $0x31, Y11, Y0, Y0
-	VMOVDQU     Y13, 256(R11)
-	VMOVDQU     Y14, 288(R11)
-	VMOVDQU     Y10, 320(R11)
-	VMOVDQU     Y15, 352(R11)
-	VMOVDQU     Y9, 384(R11)
-	VMOVDQU     Y8, 416(R11)
-	VMOVDQU     Y12, 448(R11)
-	VMOVDQU     Y0, 480(R11)
+	VMOVDQU     Y13, 432(SP)
+	VMOVDQU     Y14, 464(SP)
+	VMOVDQU     Y10, 496(SP)
+	VMOVDQU     Y15, 528(SP)
+	VMOVDQU     Y9, 560(SP)
+	VMOVDQU     Y8, 592(SP)
+	VMOVDQU     Y12, 624(SP)
+	VMOVDQU     Y0, 656(SP)
 
 	// Load constants for the round
-	VMOVDQA      512(R11), Y0
+	VMOVDQA      (R11), Y0
 	VMOVDQU      block_len<>+0(SB), Y8
-	VPBROADCASTD 640(R11), Y9
+	VPBROADCASTD 64(SP), Y9
 	VPBROADCASTD iv<>+0(SB), Y10
 	VPBROADCASTD iv<>+4(SB), Y11
 	VPBROADCASTD iv<>+8(SB), Y12
 	VPBROADCASTD iv<>+12(SB), Y13
-	VMOVDQU      544(R11), Y14
-	VMOVDQU      576(R11), Y15
+	VMOVDQU      112(SP), Y14
+	VMOVDQU      144(SP), Y15
 
 	// Save state for partial chunk if necessary
 	CMPQ    CX, R10
 	JNE     begin_rounds
-	VMOVDQU Y0, 608(R11)
-	MOVL    608(R11)(R9*4), DX
+	VMOVDQU Y0, 80(SP)
+	MOVL    80(SP)(R9*4), DX
 	MOVL    DX, (R8)
-	VMOVDQU Y1, 608(R11)
-	MOVL    608(R11)(R9*4), DX
+	VMOVDQU Y1, 80(SP)
+	MOVL    80(SP)(R9*4), DX
 	MOVL    DX, 4(R8)
-	VMOVDQU Y2, 608(R11)
-	MOVL    608(R11)(R9*4), DX
+	VMOVDQU Y2, 80(SP)
+	MOVL    80(SP)(R9*4), DX
 	MOVL    DX, 8(R8)
-	VMOVDQU Y3, 608(R11)
-	MOVL    608(R11)(R9*4), DX
+	VMOVDQU Y3, 80(SP)
+	MOVL    80(SP)(R9*4), DX
 	MOVL    DX, 12(R8)
-	VMOVDQU Y4, 608(R11)
-	MOVL    608(R11)(R9*4), DX
+	VMOVDQU Y4, 80(SP)
+	MOVL    80(SP)(R9*4), DX
 	MOVL    DX, 16(R8)
-	VMOVDQU Y5, 608(R11)
-	MOVL    608(R11)(R9*4), DX
+	VMOVDQU Y5, 80(SP)
+	MOVL    80(SP)(R9*4), DX
 	MOVL    DX, 20(R8)
-	VMOVDQU Y6, 608(R11)
-	MOVL    608(R11)(R9*4), DX
+	VMOVDQU Y6, 80(SP)
+	MOVL    80(SP)(R9*4), DX
 	MOVL    DX, 24(R8)
-	VMOVDQU Y7, 608(R11)
-	MOVL    608(R11)(R9*4), DX
+	VMOVDQU Y7, 80(SP)
+	MOVL    80(SP)(R9*4), DX
 	MOVL    DX, 28(R8)
 
 begin_rounds:
 	// Perform the rounds
 	// Round 1
-	VPADDD  (R11), Y0, Y0
-	VPADDD  64(R11), Y1, Y1
-	VPADDD  128(R11), Y2, Y2
-	VPADDD  192(R11), Y3, Y3
+	VPADDD  176(SP), Y0, Y0
+	VPADDD  240(SP), Y1, Y1
+	VPADDD  304(SP), Y2, Y2
+	VPADDD  368(SP), Y3, Y3
 	VPADDD  Y4, Y0, Y0
 	VPXOR   Y0, Y14, Y14
 	VPSHUFB rot16_shuf<>+0(SB), Y14, Y14
@@ -828,7 +329,7 @@ begin_rounds:
 	VPXOR   Y12, Y6, Y6
 	VPADDD  Y9, Y13, Y13
 	VPXOR   Y13, Y7, Y7
-	VMOVDQA Y0, 512(R11)
+	VMOVDQA Y0, (R11)
 	VPSRLD  $0x0c, Y4, Y0
 	VPSLLD  $0x14, Y4, Y4
 	VPOR    Y0, Y4, Y0
@@ -841,11 +342,11 @@ begin_rounds:
 	VPSRLD  $0x0c, Y7, Y6
 	VPSLLD  $0x14, Y7, Y7
 	VPOR    Y6, Y7, Y6
-	VMOVDQA 512(R11), Y7
-	VPADDD  32(R11), Y7, Y7
-	VPADDD  96(R11), Y1, Y1
-	VPADDD  160(R11), Y2, Y2
-	VPADDD  224(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  208(SP), Y7, Y7
+	VPADDD  272(SP), Y1, Y1
+	VPADDD  336(SP), Y2, Y2
+	VPADDD  400(SP), Y3, Y3
 	VPADDD  Y0, Y7, Y7
 	VPXOR   Y7, Y14, Y14
 	VPSHUFB rot8_shuf<>+0(SB), Y14, Y14
@@ -866,7 +367,7 @@ begin_rounds:
 	VPXOR   Y12, Y5, Y5
 	VPADDD  Y9, Y13, Y13
 	VPXOR   Y13, Y6, Y6
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x07, Y0, Y7
 	VPSLLD  $0x19, Y0, Y0
 	VPOR    Y7, Y0, Y0
@@ -879,11 +380,11 @@ begin_rounds:
 	VPSRLD  $0x07, Y6, Y7
 	VPSLLD  $0x19, Y6, Y6
 	VPOR    Y7, Y6, Y6
-	VMOVDQA 512(R11), Y7
-	VPADDD  256(R11), Y7, Y7
-	VPADDD  320(R11), Y1, Y1
-	VPADDD  384(R11), Y2, Y2
-	VPADDD  448(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  432(SP), Y7, Y7
+	VPADDD  496(SP), Y1, Y1
+	VPADDD  560(SP), Y2, Y2
+	VPADDD  624(SP), Y3, Y3
 	VPADDD  Y4, Y7, Y7
 	VPXOR   Y7, Y9, Y9
 	VPSHUFB rot16_shuf<>+0(SB), Y9, Y9
@@ -904,7 +405,7 @@ begin_rounds:
 	VPXOR   Y10, Y6, Y6
 	VPADDD  Y8, Y11, Y11
 	VPXOR   Y11, Y0, Y0
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x0c, Y4, Y7
 	VPSLLD  $0x14, Y4, Y4
 	VPOR    Y7, Y4, Y4
@@ -917,11 +418,11 @@ begin_rounds:
 	VPSRLD  $0x0c, Y0, Y7
 	VPSLLD  $0x14, Y0, Y0
 	VPOR    Y7, Y0, Y0
-	VMOVDQA 512(R11), Y7
-	VPADDD  288(R11), Y7, Y7
-	VPADDD  352(R11), Y1, Y1
-	VPADDD  416(R11), Y2, Y2
-	VPADDD  480(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  464(SP), Y7, Y7
+	VPADDD  528(SP), Y1, Y1
+	VPADDD  592(SP), Y2, Y2
+	VPADDD  656(SP), Y3, Y3
 	VPADDD  Y4, Y7, Y7
 	VPXOR   Y7, Y9, Y9
 	VPSHUFB rot8_shuf<>+0(SB), Y9, Y9
@@ -942,7 +443,7 @@ begin_rounds:
 	VPXOR   Y10, Y6, Y6
 	VPADDD  Y8, Y11, Y11
 	VPXOR   Y11, Y0, Y0
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x07, Y4, Y7
 	VPSLLD  $0x19, Y4, Y4
 	VPOR    Y7, Y4, Y4
@@ -957,11 +458,11 @@ begin_rounds:
 	VPOR    Y7, Y0, Y0
 
 	// Round 2
-	VMOVDQA 512(R11), Y7
-	VPADDD  64(R11), Y7, Y7
-	VPADDD  96(R11), Y1, Y1
-	VPADDD  224(R11), Y2, Y2
-	VPADDD  128(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  240(SP), Y7, Y7
+	VPADDD  272(SP), Y1, Y1
+	VPADDD  400(SP), Y2, Y2
+	VPADDD  304(SP), Y3, Y3
 	VPADDD  Y0, Y7, Y7
 	VPXOR   Y7, Y14, Y14
 	VPSHUFB rot16_shuf<>+0(SB), Y14, Y14
@@ -982,7 +483,7 @@ begin_rounds:
 	VPXOR   Y12, Y5, Y5
 	VPADDD  Y9, Y13, Y13
 	VPXOR   Y13, Y6, Y6
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x0c, Y0, Y7
 	VPSLLD  $0x14, Y0, Y0
 	VPOR    Y7, Y0, Y0
@@ -995,11 +496,11 @@ begin_rounds:
 	VPSRLD  $0x0c, Y6, Y7
 	VPSLLD  $0x14, Y6, Y6
 	VPOR    Y7, Y6, Y6
-	VMOVDQA 512(R11), Y7
-	VPADDD  192(R11), Y7, Y7
-	VPADDD  320(R11), Y1, Y1
-	VPADDD  (R11), Y2, Y2
-	VPADDD  416(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  368(SP), Y7, Y7
+	VPADDD  496(SP), Y1, Y1
+	VPADDD  176(SP), Y2, Y2
+	VPADDD  592(SP), Y3, Y3
 	VPADDD  Y0, Y7, Y7
 	VPXOR   Y7, Y14, Y14
 	VPSHUFB rot8_shuf<>+0(SB), Y14, Y14
@@ -1020,7 +521,7 @@ begin_rounds:
 	VPXOR   Y12, Y5, Y5
 	VPADDD  Y9, Y13, Y13
 	VPXOR   Y13, Y6, Y6
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x07, Y0, Y7
 	VPSLLD  $0x19, Y0, Y0
 	VPOR    Y7, Y0, Y0
@@ -1033,11 +534,11 @@ begin_rounds:
 	VPSRLD  $0x07, Y6, Y7
 	VPSLLD  $0x19, Y6, Y6
 	VPOR    Y7, Y6, Y6
-	VMOVDQA 512(R11), Y7
-	VPADDD  32(R11), Y7, Y7
-	VPADDD  384(R11), Y1, Y1
-	VPADDD  288(R11), Y2, Y2
-	VPADDD  480(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  208(SP), Y7, Y7
+	VPADDD  560(SP), Y1, Y1
+	VPADDD  464(SP), Y2, Y2
+	VPADDD  656(SP), Y3, Y3
 	VPADDD  Y4, Y7, Y7
 	VPXOR   Y7, Y9, Y9
 	VPSHUFB rot16_shuf<>+0(SB), Y9, Y9
@@ -1058,7 +559,7 @@ begin_rounds:
 	VPXOR   Y10, Y6, Y6
 	VPADDD  Y8, Y11, Y11
 	VPXOR   Y11, Y0, Y0
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x0c, Y4, Y7
 	VPSLLD  $0x14, Y4, Y4
 	VPOR    Y7, Y4, Y4
@@ -1071,11 +572,11 @@ begin_rounds:
 	VPSRLD  $0x0c, Y0, Y7
 	VPSLLD  $0x14, Y0, Y0
 	VPOR    Y7, Y0, Y0
-	VMOVDQA 512(R11), Y7
-	VPADDD  352(R11), Y7, Y7
-	VPADDD  160(R11), Y1, Y1
-	VPADDD  448(R11), Y2, Y2
-	VPADDD  256(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  528(SP), Y7, Y7
+	VPADDD  336(SP), Y1, Y1
+	VPADDD  624(SP), Y2, Y2
+	VPADDD  432(SP), Y3, Y3
 	VPADDD  Y4, Y7, Y7
 	VPXOR   Y7, Y9, Y9
 	VPSHUFB rot8_shuf<>+0(SB), Y9, Y9
@@ -1096,7 +597,7 @@ begin_rounds:
 	VPXOR   Y10, Y6, Y6
 	VPADDD  Y8, Y11, Y11
 	VPXOR   Y11, Y0, Y0
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x07, Y4, Y7
 	VPSLLD  $0x19, Y4, Y4
 	VPOR    Y7, Y4, Y4
@@ -1111,11 +612,11 @@ begin_rounds:
 	VPOR    Y7, Y0, Y0
 
 	// Round 3
-	VMOVDQA 512(R11), Y7
-	VPADDD  96(R11), Y7, Y7
-	VPADDD  320(R11), Y1, Y1
-	VPADDD  416(R11), Y2, Y2
-	VPADDD  224(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  272(SP), Y7, Y7
+	VPADDD  496(SP), Y1, Y1
+	VPADDD  592(SP), Y2, Y2
+	VPADDD  400(SP), Y3, Y3
 	VPADDD  Y0, Y7, Y7
 	VPXOR   Y7, Y14, Y14
 	VPSHUFB rot16_shuf<>+0(SB), Y14, Y14
@@ -1136,7 +637,7 @@ begin_rounds:
 	VPXOR   Y12, Y5, Y5
 	VPADDD  Y9, Y13, Y13
 	VPXOR   Y13, Y6, Y6
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x0c, Y0, Y7
 	VPSLLD  $0x14, Y0, Y0
 	VPOR    Y7, Y0, Y0
@@ -1149,11 +650,11 @@ begin_rounds:
 	VPSRLD  $0x0c, Y6, Y7
 	VPSLLD  $0x14, Y6, Y6
 	VPOR    Y7, Y6, Y6
-	VMOVDQA 512(R11), Y7
-	VPADDD  128(R11), Y7, Y7
-	VPADDD  384(R11), Y1, Y1
-	VPADDD  64(R11), Y2, Y2
-	VPADDD  448(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  304(SP), Y7, Y7
+	VPADDD  560(SP), Y1, Y1
+	VPADDD  240(SP), Y2, Y2
+	VPADDD  624(SP), Y3, Y3
 	VPADDD  Y0, Y7, Y7
 	VPXOR   Y7, Y14, Y14
 	VPSHUFB rot8_shuf<>+0(SB), Y14, Y14
@@ -1174,7 +675,7 @@ begin_rounds:
 	VPXOR   Y12, Y5, Y5
 	VPADDD  Y9, Y13, Y13
 	VPXOR   Y13, Y6, Y6
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x07, Y0, Y7
 	VPSLLD  $0x19, Y0, Y0
 	VPOR    Y7, Y0, Y0
@@ -1187,11 +688,11 @@ begin_rounds:
 	VPSRLD  $0x07, Y6, Y7
 	VPSLLD  $0x19, Y6, Y6
 	VPOR    Y7, Y6, Y6
-	VMOVDQA 512(R11), Y7
-	VPADDD  192(R11), Y7, Y7
-	VPADDD  288(R11), Y1, Y1
-	VPADDD  352(R11), Y2, Y2
-	VPADDD  256(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  368(SP), Y7, Y7
+	VPADDD  464(SP), Y1, Y1
+	VPADDD  528(SP), Y2, Y2
+	VPADDD  432(SP), Y3, Y3
 	VPADDD  Y4, Y7, Y7
 	VPXOR   Y7, Y9, Y9
 	VPSHUFB rot16_shuf<>+0(SB), Y9, Y9
@@ -1212,7 +713,7 @@ begin_rounds:
 	VPXOR   Y10, Y6, Y6
 	VPADDD  Y8, Y11, Y11
 	VPXOR   Y11, Y0, Y0
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x0c, Y4, Y7
 	VPSLLD  $0x14, Y4, Y4
 	VPOR    Y7, Y4, Y4
@@ -1225,11 +726,11 @@ begin_rounds:
 	VPSRLD  $0x0c, Y0, Y7
 	VPSLLD  $0x14, Y0, Y0
 	VPOR    Y7, Y0, Y0
-	VMOVDQA 512(R11), Y7
-	VPADDD  160(R11), Y7, Y7
-	VPADDD  (R11), Y1, Y1
-	VPADDD  480(R11), Y2, Y2
-	VPADDD  32(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  336(SP), Y7, Y7
+	VPADDD  176(SP), Y1, Y1
+	VPADDD  656(SP), Y2, Y2
+	VPADDD  208(SP), Y3, Y3
 	VPADDD  Y4, Y7, Y7
 	VPXOR   Y7, Y9, Y9
 	VPSHUFB rot8_shuf<>+0(SB), Y9, Y9
@@ -1250,7 +751,7 @@ begin_rounds:
 	VPXOR   Y10, Y6, Y6
 	VPADDD  Y8, Y11, Y11
 	VPXOR   Y11, Y0, Y0
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x07, Y4, Y7
 	VPSLLD  $0x19, Y4, Y4
 	VPOR    Y7, Y4, Y4
@@ -1265,11 +766,11 @@ begin_rounds:
 	VPOR    Y7, Y0, Y0
 
 	// Round 4
-	VMOVDQA 512(R11), Y7
-	VPADDD  320(R11), Y7, Y7
-	VPADDD  384(R11), Y1, Y1
-	VPADDD  448(R11), Y2, Y2
-	VPADDD  416(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  496(SP), Y7, Y7
+	VPADDD  560(SP), Y1, Y1
+	VPADDD  624(SP), Y2, Y2
+	VPADDD  592(SP), Y3, Y3
 	VPADDD  Y0, Y7, Y7
 	VPXOR   Y7, Y14, Y14
 	VPSHUFB rot16_shuf<>+0(SB), Y14, Y14
@@ -1290,7 +791,7 @@ begin_rounds:
 	VPXOR   Y12, Y5, Y5
 	VPADDD  Y9, Y13, Y13
 	VPXOR   Y13, Y6, Y6
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x0c, Y0, Y7
 	VPSLLD  $0x14, Y0, Y0
 	VPOR    Y7, Y0, Y0
@@ -1303,11 +804,11 @@ begin_rounds:
 	VPSRLD  $0x0c, Y6, Y7
 	VPSLLD  $0x14, Y6, Y6
 	VPOR    Y7, Y6, Y6
-	VMOVDQA 512(R11), Y7
-	VPADDD  224(R11), Y7, Y7
-	VPADDD  288(R11), Y1, Y1
-	VPADDD  96(R11), Y2, Y2
-	VPADDD  480(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  400(SP), Y7, Y7
+	VPADDD  464(SP), Y1, Y1
+	VPADDD  272(SP), Y2, Y2
+	VPADDD  656(SP), Y3, Y3
 	VPADDD  Y0, Y7, Y7
 	VPXOR   Y7, Y14, Y14
 	VPSHUFB rot8_shuf<>+0(SB), Y14, Y14
@@ -1328,7 +829,7 @@ begin_rounds:
 	VPXOR   Y12, Y5, Y5
 	VPADDD  Y9, Y13, Y13
 	VPXOR   Y13, Y6, Y6
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x07, Y0, Y7
 	VPSLLD  $0x19, Y0, Y0
 	VPOR    Y7, Y0, Y0
@@ -1341,11 +842,11 @@ begin_rounds:
 	VPSRLD  $0x07, Y6, Y7
 	VPSLLD  $0x19, Y6, Y6
 	VPOR    Y7, Y6, Y6
-	VMOVDQA 512(R11), Y7
-	VPADDD  128(R11), Y7, Y7
-	VPADDD  352(R11), Y1, Y1
-	VPADDD  160(R11), Y2, Y2
-	VPADDD  32(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  304(SP), Y7, Y7
+	VPADDD  528(SP), Y1, Y1
+	VPADDD  336(SP), Y2, Y2
+	VPADDD  208(SP), Y3, Y3
 	VPADDD  Y4, Y7, Y7
 	VPXOR   Y7, Y9, Y9
 	VPSHUFB rot16_shuf<>+0(SB), Y9, Y9
@@ -1366,7 +867,7 @@ begin_rounds:
 	VPXOR   Y10, Y6, Y6
 	VPADDD  Y8, Y11, Y11
 	VPXOR   Y11, Y0, Y0
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x0c, Y4, Y7
 	VPSLLD  $0x14, Y4, Y4
 	VPOR    Y7, Y4, Y4
@@ -1379,11 +880,11 @@ begin_rounds:
 	VPSRLD  $0x0c, Y0, Y7
 	VPSLLD  $0x14, Y0, Y0
 	VPOR    Y7, Y0, Y0
-	VMOVDQA 512(R11), Y7
-	VPADDD  (R11), Y7, Y7
-	VPADDD  64(R11), Y1, Y1
-	VPADDD  256(R11), Y2, Y2
-	VPADDD  192(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  176(SP), Y7, Y7
+	VPADDD  240(SP), Y1, Y1
+	VPADDD  432(SP), Y2, Y2
+	VPADDD  368(SP), Y3, Y3
 	VPADDD  Y4, Y7, Y7
 	VPXOR   Y7, Y9, Y9
 	VPSHUFB rot8_shuf<>+0(SB), Y9, Y9
@@ -1404,7 +905,7 @@ begin_rounds:
 	VPXOR   Y10, Y6, Y6
 	VPADDD  Y8, Y11, Y11
 	VPXOR   Y11, Y0, Y0
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x07, Y4, Y7
 	VPSLLD  $0x19, Y4, Y4
 	VPOR    Y7, Y4, Y4
@@ -1419,11 +920,11 @@ begin_rounds:
 	VPOR    Y7, Y0, Y0
 
 	// Round 5
-	VMOVDQA 512(R11), Y7
-	VPADDD  384(R11), Y7, Y7
-	VPADDD  288(R11), Y1, Y1
-	VPADDD  480(R11), Y2, Y2
-	VPADDD  448(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  560(SP), Y7, Y7
+	VPADDD  464(SP), Y1, Y1
+	VPADDD  656(SP), Y2, Y2
+	VPADDD  624(SP), Y3, Y3
 	VPADDD  Y0, Y7, Y7
 	VPXOR   Y7, Y14, Y14
 	VPSHUFB rot16_shuf<>+0(SB), Y14, Y14
@@ -1444,7 +945,7 @@ begin_rounds:
 	VPXOR   Y12, Y5, Y5
 	VPADDD  Y9, Y13, Y13
 	VPXOR   Y13, Y6, Y6
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x0c, Y0, Y7
 	VPSLLD  $0x14, Y0, Y0
 	VPOR    Y7, Y0, Y0
@@ -1457,11 +958,11 @@ begin_rounds:
 	VPSRLD  $0x0c, Y6, Y7
 	VPSLLD  $0x14, Y6, Y6
 	VPOR    Y7, Y6, Y6
-	VMOVDQA 512(R11), Y7
-	VPADDD  416(R11), Y7, Y7
-	VPADDD  352(R11), Y1, Y1
-	VPADDD  320(R11), Y2, Y2
-	VPADDD  256(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  592(SP), Y7, Y7
+	VPADDD  528(SP), Y1, Y1
+	VPADDD  496(SP), Y2, Y2
+	VPADDD  432(SP), Y3, Y3
 	VPADDD  Y0, Y7, Y7
 	VPXOR   Y7, Y14, Y14
 	VPSHUFB rot8_shuf<>+0(SB), Y14, Y14
@@ -1482,7 +983,7 @@ begin_rounds:
 	VPXOR   Y12, Y5, Y5
 	VPADDD  Y9, Y13, Y13
 	VPXOR   Y13, Y6, Y6
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x07, Y0, Y7
 	VPSLLD  $0x19, Y0, Y0
 	VPOR    Y7, Y0, Y0
@@ -1495,11 +996,11 @@ begin_rounds:
 	VPSRLD  $0x07, Y6, Y7
 	VPSLLD  $0x19, Y6, Y6
 	VPOR    Y7, Y6, Y6
-	VMOVDQA 512(R11), Y7
-	VPADDD  224(R11), Y7, Y7
-	VPADDD  160(R11), Y1, Y1
-	VPADDD  (R11), Y2, Y2
-	VPADDD  192(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  400(SP), Y7, Y7
+	VPADDD  336(SP), Y1, Y1
+	VPADDD  176(SP), Y2, Y2
+	VPADDD  368(SP), Y3, Y3
 	VPADDD  Y4, Y7, Y7
 	VPXOR   Y7, Y9, Y9
 	VPSHUFB rot16_shuf<>+0(SB), Y9, Y9
@@ -1520,7 +1021,7 @@ begin_rounds:
 	VPXOR   Y10, Y6, Y6
 	VPADDD  Y8, Y11, Y11
 	VPXOR   Y11, Y0, Y0
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x0c, Y4, Y7
 	VPSLLD  $0x14, Y4, Y4
 	VPOR    Y7, Y4, Y4
@@ -1533,11 +1034,11 @@ begin_rounds:
 	VPSRLD  $0x0c, Y0, Y7
 	VPSLLD  $0x14, Y0, Y0
 	VPOR    Y7, Y0, Y0
-	VMOVDQA 512(R11), Y7
-	VPADDD  64(R11), Y7, Y7
-	VPADDD  96(R11), Y1, Y1
-	VPADDD  32(R11), Y2, Y2
-	VPADDD  128(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  240(SP), Y7, Y7
+	VPADDD  272(SP), Y1, Y1
+	VPADDD  208(SP), Y2, Y2
+	VPADDD  304(SP), Y3, Y3
 	VPADDD  Y4, Y7, Y7
 	VPXOR   Y7, Y9, Y9
 	VPSHUFB rot8_shuf<>+0(SB), Y9, Y9
@@ -1558,7 +1059,7 @@ begin_rounds:
 	VPXOR   Y10, Y6, Y6
 	VPADDD  Y8, Y11, Y11
 	VPXOR   Y11, Y0, Y0
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x07, Y4, Y7
 	VPSLLD  $0x19, Y4, Y4
 	VPOR    Y7, Y4, Y4
@@ -1573,11 +1074,11 @@ begin_rounds:
 	VPOR    Y7, Y0, Y0
 
 	// Round 6
-	VMOVDQA 512(R11), Y7
-	VPADDD  288(R11), Y7, Y7
-	VPADDD  352(R11), Y1, Y1
-	VPADDD  256(R11), Y2, Y2
-	VPADDD  480(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  464(SP), Y7, Y7
+	VPADDD  528(SP), Y1, Y1
+	VPADDD  432(SP), Y2, Y2
+	VPADDD  656(SP), Y3, Y3
 	VPADDD  Y0, Y7, Y7
 	VPXOR   Y7, Y14, Y14
 	VPSHUFB rot16_shuf<>+0(SB), Y14, Y14
@@ -1598,7 +1099,7 @@ begin_rounds:
 	VPXOR   Y12, Y5, Y5
 	VPADDD  Y9, Y13, Y13
 	VPXOR   Y13, Y6, Y6
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x0c, Y0, Y7
 	VPSLLD  $0x14, Y0, Y0
 	VPOR    Y7, Y0, Y0
@@ -1611,11 +1112,11 @@ begin_rounds:
 	VPSRLD  $0x0c, Y6, Y7
 	VPSLLD  $0x14, Y6, Y6
 	VPOR    Y7, Y6, Y6
-	VMOVDQA 512(R11), Y7
-	VPADDD  448(R11), Y7, Y7
-	VPADDD  160(R11), Y1, Y1
-	VPADDD  384(R11), Y2, Y2
-	VPADDD  32(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  624(SP), Y7, Y7
+	VPADDD  336(SP), Y1, Y1
+	VPADDD  560(SP), Y2, Y2
+	VPADDD  208(SP), Y3, Y3
 	VPADDD  Y0, Y7, Y7
 	VPXOR   Y7, Y14, Y14
 	VPSHUFB rot8_shuf<>+0(SB), Y14, Y14
@@ -1636,7 +1137,7 @@ begin_rounds:
 	VPXOR   Y12, Y5, Y5
 	VPADDD  Y9, Y13, Y13
 	VPXOR   Y13, Y6, Y6
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x07, Y0, Y7
 	VPSLLD  $0x19, Y0, Y0
 	VPOR    Y7, Y0, Y0
@@ -1649,11 +1150,11 @@ begin_rounds:
 	VPSRLD  $0x07, Y6, Y7
 	VPSLLD  $0x19, Y6, Y6
 	VPOR    Y7, Y6, Y6
-	VMOVDQA 512(R11), Y7
-	VPADDD  416(R11), Y7, Y7
-	VPADDD  (R11), Y1, Y1
-	VPADDD  64(R11), Y2, Y2
-	VPADDD  128(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  592(SP), Y7, Y7
+	VPADDD  176(SP), Y1, Y1
+	VPADDD  240(SP), Y2, Y2
+	VPADDD  304(SP), Y3, Y3
 	VPADDD  Y4, Y7, Y7
 	VPXOR   Y7, Y9, Y9
 	VPSHUFB rot16_shuf<>+0(SB), Y9, Y9
@@ -1674,7 +1175,7 @@ begin_rounds:
 	VPXOR   Y10, Y6, Y6
 	VPADDD  Y8, Y11, Y11
 	VPXOR   Y11, Y0, Y0
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x0c, Y4, Y7
 	VPSLLD  $0x14, Y4, Y4
 	VPOR    Y7, Y4, Y4
@@ -1687,11 +1188,11 @@ begin_rounds:
 	VPSRLD  $0x0c, Y0, Y7
 	VPSLLD  $0x14, Y0, Y0
 	VPOR    Y7, Y0, Y0
-	VMOVDQA 512(R11), Y7
-	VPADDD  96(R11), Y7, Y7
-	VPADDD  320(R11), Y1, Y1
-	VPADDD  192(R11), Y2, Y2
-	VPADDD  224(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  272(SP), Y7, Y7
+	VPADDD  496(SP), Y1, Y1
+	VPADDD  368(SP), Y2, Y2
+	VPADDD  400(SP), Y3, Y3
 	VPADDD  Y4, Y7, Y7
 	VPXOR   Y7, Y9, Y9
 	VPSHUFB rot8_shuf<>+0(SB), Y9, Y9
@@ -1712,7 +1213,7 @@ begin_rounds:
 	VPXOR   Y10, Y6, Y6
 	VPADDD  Y8, Y11, Y11
 	VPXOR   Y11, Y0, Y0
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x07, Y4, Y7
 	VPSLLD  $0x19, Y4, Y4
 	VPOR    Y7, Y4, Y4
@@ -1727,11 +1228,11 @@ begin_rounds:
 	VPOR    Y7, Y0, Y0
 
 	// Round 7
-	VMOVDQA 512(R11), Y7
-	VPADDD  352(R11), Y7, Y7
-	VPADDD  160(R11), Y1, Y1
-	VPADDD  32(R11), Y2, Y2
-	VPADDD  256(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  528(SP), Y7, Y7
+	VPADDD  336(SP), Y1, Y1
+	VPADDD  208(SP), Y2, Y2
+	VPADDD  432(SP), Y3, Y3
 	VPADDD  Y0, Y7, Y7
 	VPXOR   Y7, Y14, Y14
 	VPSHUFB rot16_shuf<>+0(SB), Y14, Y14
@@ -1752,7 +1253,7 @@ begin_rounds:
 	VPXOR   Y12, Y5, Y5
 	VPADDD  Y9, Y13, Y13
 	VPXOR   Y13, Y6, Y6
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x0c, Y0, Y7
 	VPSLLD  $0x14, Y0, Y0
 	VPOR    Y7, Y0, Y0
@@ -1765,11 +1266,11 @@ begin_rounds:
 	VPSRLD  $0x0c, Y6, Y7
 	VPSLLD  $0x14, Y6, Y6
 	VPOR    Y7, Y6, Y6
-	VMOVDQA 512(R11), Y7
-	VPADDD  480(R11), Y7, Y7
-	VPADDD  (R11), Y1, Y1
-	VPADDD  288(R11), Y2, Y2
-	VPADDD  192(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  656(SP), Y7, Y7
+	VPADDD  176(SP), Y1, Y1
+	VPADDD  464(SP), Y2, Y2
+	VPADDD  368(SP), Y3, Y3
 	VPADDD  Y0, Y7, Y7
 	VPXOR   Y7, Y14, Y14
 	VPSHUFB rot8_shuf<>+0(SB), Y14, Y14
@@ -1790,7 +1291,7 @@ begin_rounds:
 	VPXOR   Y12, Y5, Y5
 	VPADDD  Y9, Y13, Y13
 	VPXOR   Y13, Y6, Y6
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x07, Y0, Y7
 	VPSLLD  $0x19, Y0, Y0
 	VPOR    Y7, Y0, Y0
@@ -1803,11 +1304,11 @@ begin_rounds:
 	VPSRLD  $0x07, Y6, Y7
 	VPSLLD  $0x19, Y6, Y6
 	VPOR    Y7, Y6, Y6
-	VMOVDQA 512(R11), Y7
-	VPADDD  448(R11), Y7, Y7
-	VPADDD  64(R11), Y1, Y1
-	VPADDD  96(R11), Y2, Y2
-	VPADDD  224(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  624(SP), Y7, Y7
+	VPADDD  240(SP), Y1, Y1
+	VPADDD  272(SP), Y2, Y2
+	VPADDD  400(SP), Y3, Y3
 	VPADDD  Y4, Y7, Y7
 	VPXOR   Y7, Y9, Y9
 	VPSHUFB rot16_shuf<>+0(SB), Y9, Y9
@@ -1828,7 +1329,7 @@ begin_rounds:
 	VPXOR   Y10, Y6, Y6
 	VPADDD  Y8, Y11, Y11
 	VPXOR   Y11, Y0, Y0
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x0c, Y4, Y7
 	VPSLLD  $0x14, Y4, Y4
 	VPOR    Y7, Y4, Y4
@@ -1841,11 +1342,11 @@ begin_rounds:
 	VPSRLD  $0x0c, Y0, Y7
 	VPSLLD  $0x14, Y0, Y0
 	VPOR    Y7, Y0, Y0
-	VMOVDQA 512(R11), Y7
-	VPADDD  320(R11), Y7, Y7
-	VPADDD  384(R11), Y1, Y1
-	VPADDD  128(R11), Y2, Y2
-	VPADDD  416(R11), Y3, Y3
+	VMOVDQA (R11), Y7
+	VPADDD  496(SP), Y7, Y7
+	VPADDD  560(SP), Y1, Y1
+	VPADDD  304(SP), Y2, Y2
+	VPADDD  592(SP), Y3, Y3
 	VPADDD  Y4, Y7, Y7
 	VPXOR   Y7, Y9, Y9
 	VPSHUFB rot8_shuf<>+0(SB), Y9, Y9
@@ -1866,7 +1367,7 @@ begin_rounds:
 	VPXOR   Y10, Y6, Y6
 	VPADDD  Y8, Y11, Y11
 	VPXOR   Y11, Y0, Y0
-	VMOVDQA Y7, 512(R11)
+	VMOVDQA Y7, (R11)
 	VPSRLD  $0x07, Y4, Y7
 	VPSLLD  $0x19, Y4, Y4
 	VPOR    Y7, Y4, Y4
@@ -1882,7 +1383,7 @@ begin_rounds:
 
 	// Finalize rounds
 	VPXOR Y9, Y6, Y6
-	VPXOR 512(R11), Y10, Y7
+	VPXOR (R11), Y10, Y7
 	VPXOR Y11, Y1, Y1
 	VPXOR Y12, Y2, Y2
 	VPXOR Y13, Y3, Y3
@@ -1909,7 +1410,7 @@ loop_trailer:
 	CMPQ CX, $0x000003c0
 	JEQ  finalize
 	ADDQ $0x40, CX
-	MOVL BX, 640(R11)
+	MOVL BX, 64(SP)
 	JMP  loop
 
 finalize:
@@ -1925,18 +1426,20 @@ finalize:
 	VZEROUPPER
 	RET
 
-// func HashP(left *[64]uint32, right *[64]uint32, flags uint32, key *[8]uint32, out *[64]uint32, n int)
+// func HashP(left *[32]uint32, right *[32]uint32, flags uint8, key *[8]uint32, out *[32]uint32, n int)
 // Requires: AVX, AVX2
 TEXT ·HashP(SB), NOSPLIT, $72-48
-	MOVQ left+0(FP), AX
-	MOVQ right+8(FP), CX
-	MOVL flags+16(FP), DX
-	MOVQ key+24(FP), BX
-	MOVQ out+32(FP), SI
+	MOVQ    left+0(FP), AX
+	MOVQ    right+8(FP), CX
+	MOVBLZX flags+16(FP), DX
+	MOVQ    key+24(FP), BX
+	MOVQ    out+32(FP), SI
 
 	// Allocate local space and align it
 	LEAQ 31(SP), DI
-	ANDQ $-32, DI
+	MOVQ $0x000000000000001f, R8
+	NOTQ R8
+	ANDQ R8, DI
 
 	// Set up flags value
 	MOVL DX, 64(SP)
