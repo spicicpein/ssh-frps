@@ -7,8 +7,11 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"time"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/eventlog"
 	"golang.org/x/sys/windows/svc/mgr"
@@ -95,14 +98,26 @@ func (s *winsshService) Execute(args []string, r <-chan svc.ChangeRequest, chang
 	const accepted = svc.AcceptStop | svc.AcceptShutdown
 
 	changes <- svc.Status{State: svc.StartPending}
-	go s.app() // app() блокируется навсегда сам по себе — не ждём его
+	bootLog("Execute: StartPending, запускаю приложение")
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				msg := fmt.Sprintf("ПАНИКА приложения: %v\n%s", r, debug.Stack())
+				log.Print(msg)
+				bootLog("%s", msg)
+			}
+		}()
+		s.app() // app() блокируется навсегда сам по себе — не ждём его
+	}()
 	changes <- svc.Status{State: svc.Running, Accepts: accepted}
+	bootLog("Execute: статус Running отправлен")
 
 	for req := range r {
 		switch req.Cmd {
 		case svc.Interrogate:
 			changes <- req.CurrentStatus
 		case svc.Stop, svc.Shutdown:
+			bootLog("Execute: получена команда остановки")
 			changes <- svc.Status{State: svc.StopPending}
 			// app() не поддерживает graceful shutdown (нет состояния,
 			// которое было бы жалко потерять — host_key/id_rsa уже на
@@ -115,24 +130,44 @@ func (s *winsshService) Execute(args []string, r <-chan svc.ChangeRequest, chang
 }
 
 func runAsService(app func(), regKey string) {
+	setupServiceLogging()
+	bootLog("main: режим службы, regKey=%q, cwd=%q", regKey, mustGetwd())
 	if regKey == "" {
 		var err error
 		regKey, err = currentServiceName()
 		if err != nil {
-			log.Printf("не удалось определить имя службы через SCM: %v", err)
-			return
+			// Раньше здесь был return: процесс тихо выходил, не вызвав svc.Run, и
+			// SCM показывал «служба не ответила вовремя» (1053). Для службы типа
+			// WIN32_OWN_PROCESS имя при регистрации в SCM не важно — используем
+			// запасное и продолжаем.
+			log.Printf("не удалось определить имя службы через SCM: %v — использую запасное имя", err)
+			bootLog("имя службы не определено: %v — запасное имя", err)
+			regKey = "winssh-tunnel"
 		}
 	}
+	bootLog("имя службы: %q", regKey)
 	elog, err := eventlog.Open(regKey)
 	if err == nil {
 		defer elog.Close()
 		elog.Info(1, "winssh-tunnel: служба запускается")
+	} else {
+		bootLog("eventlog.Open: %v (не критично)", err)
 	}
+	bootLog("вызываю svc.Run")
 	if err := svc.Run(regKey, &winsshService{app: app}); err != nil {
+		bootLog("svc.Run вернул ошибку: %v", err)
+		log.Printf("svc.Run: %v", err)
 		if elog != nil {
 			elog.Error(1, fmt.Sprintf("winssh-tunnel: ошибка службы: %v", err))
 		}
+		return
 	}
+	bootLog("svc.Run завершился штатно")
+}
+
+func mustGetwd() string {
+	wd, _ := os.Getwd()
+	return wd
 }
 
 // currentServiceName ищет службу, которой принадлежит текущий процесс.
@@ -337,4 +372,29 @@ func controlService(regKey string, cmd svc.Cmd, to svc.State) error {
 		return fmt.Errorf("служба не перешла в нужное состояние вовремя (сейчас: %d)", status.State)
 	}
 	return nil
+}
+
+// setupServiceLogging направляет логи службы в файл winssh-tunnel.log (в папке
+// конфига — это рабочая папка после chdir в main) и перехватывает stdout/stderr:
+// у службы нет консоли, и без этого сообщения, паники и аварийные дампы Go
+// пропадали бы бесследно. Размер ограничен: при превышении 5 МБ файл
+// переименовывается в .1 (прежний .1 удаляется).
+func setupServiceLogging() {
+	const name = "winssh-tunnel.log"
+	if st, err := os.Stat(name); err == nil && st.Size() > 5<<20 {
+		_ = os.Remove(name + ".1")
+		_ = os.Rename(name, name+".1")
+	}
+	f, err := os.OpenFile(name, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		bootLog("не могу открыть %s: %v", name, err)
+		return
+	}
+	log.SetOutput(f)
+	os.Stdout, os.Stderr = f, f
+	_ = windows.SetStdHandle(windows.STD_OUTPUT_HANDLE, windows.Handle(f.Fd()))
+	_ = windows.SetStdHandle(windows.STD_ERROR_HANDLE, windows.Handle(f.Fd()))
+	debug.SetTraceback("all")
+	log.Printf("=== winssh-tunnel запущен как служба, pid=%d, go=%s ===", os.Getpid(), runtime.Version())
+	bootLog("лог службы: %s", filepath.Join(mustGetwd(), name))
 }
