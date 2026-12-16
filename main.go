@@ -13,6 +13,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -107,6 +108,23 @@ type parsedArgs struct {
 	RegKey    string // -k/--key; пусто = дефолт "frpwin"
 	Name      string // -n/--name; пусто = дефолт "Frpwin"
 	Desc      string // -d/--desc; пусто = дефолт "Windows frp"
+
+	// Log — включает запись логов на диск (--log/-L). Без этого флага
+	// winssh-tunnel.log и winssh-tunnel-boot.log НЕ создаются ни в одном
+	// режиме запуска (консоль, служба, планировщик) — см. setupFileLogging
+	// здесь и bootLog в bootlog_windows.go.
+	Log bool
+
+	// Параметры регистрации задачи в Планировщике заданий Windows —
+	// запасной вариант, если регистрация как службы не работает.
+	// См. scheduler_windows.go.
+	Schedule     bool     // --schedule — зарегистрировать задачу
+	Unschedule   bool     // --unschedule — удалить задачу
+	TaskName     string   // --task-name; пусто = дефолт "winssh-tunnel"
+	TaskDesc     string   // --task-desc/--task-description
+	OnStart      bool     // --on-start — триггер "при старте системы"
+	AtTimes      []string // --at-time HH:MM (можно указать несколько раз) — триггер "по времени", ежедневно
+	RetryMinutes int      // --retry-minutes N — бесконечный перезапуск при падении, раз в N минут
 }
 
 // parseArgs — простой ручной разбор флагов: поддерживает и короткую, и
@@ -145,16 +163,53 @@ func parseArgs(args []string) parsedArgs {
 				i++
 				p.Desc = args[i]
 			}
+		case "-L", "--log":
+			p.Log = true
+		case "--schedule", "--install-task":
+			p.Schedule = true
+		case "--unschedule", "--uninstall-task":
+			p.Unschedule = true
+		case "--task-name":
+			if i+1 < len(args) {
+				i++
+				p.TaskName = args[i]
+			}
+		case "--task-desc", "--task-description":
+			if i+1 < len(args) {
+				i++
+				p.TaskDesc = args[i]
+			}
+		case "--on-start":
+			p.OnStart = true
+		case "--at-time":
+			if i+1 < len(args) {
+				i++
+				p.AtTimes = append(p.AtTimes, args[i])
+			}
+		case "--retry-minutes":
+			if i+1 < len(args) {
+				i++
+				if n, err := strconv.Atoi(args[i]); err == nil && n > 0 {
+					p.RetryMinutes = n
+				}
+			}
 		}
 	}
 	return p
 }
 
-// serviceCommandArgs возвращает аргументы, записываемые в ImagePath службы.
-// Имя службы не передаём как -k: новый процесс службы находит собственное имя
-// по PID через SCM. Это также не ломает старые службы, которые уже хранят -k.
-func serviceCommandArgs(configPath string) []string {
-	return []string{"-c", configPath}
+// serviceCommandArgs возвращает аргументы, записываемые в ImagePath службы
+// (и Arguments задачи Планировщика — см. scheduler_windows.go). Имя службы
+// не передаём как -k: новый процесс службы находит собственное имя по PID
+// через SCM. Это также не ломает старые службы, которые уже хранят -k.
+// enableLog=true дописывает --log, чтобы зарегистрированный запуск сохранял
+// выбор пользователя насчёт логирования на диск.
+func serviceCommandArgs(configPath string, enableLog bool) []string {
+	args := []string{"-c", configPath}
+	if enableLog {
+		args = append(args, "--log")
+	}
+	return args
 }
 
 var winEnvVarPattern = regexp.MustCompile(`%([^%]+)%`)
@@ -587,6 +642,35 @@ func runApp() {
 	select {}
 }
 
+// logFile — открытый файл winssh-tunnel.log, если включено логирование на
+// диск (--log). Пакетная переменная: на Windows под службой дополнительно
+// нужен её хендл, чтобы перенаправить туда же stdout/stderr (см.
+// redirectStdHandlesToLog в service_windows.go) — без этого паники и
+// аварийные дампы Go в режиме службы пропадали бы бесследно.
+var logFile *os.File
+
+// setupFileLogging открывает winssh-tunnel.log в текущей рабочей папке
+// (к этому моменту уже сделан chdir в папку конфига) и переключает
+// стандартный log на запись в файл, с ротацией при превышении 5 МБ.
+// Вызывается ТОЛЬКО если передан --log/-L — без этого флага НИКАКИЕ логи
+// (ни этот файл, ни winssh-tunnel-boot.log, см. bootlog_windows.go) на диск
+// не пишутся, ни в одном режиме запуска (консоль/служба/планировщик).
+func setupFileLogging() {
+	const name = "winssh-tunnel.log"
+	if st, err := os.Stat(name); err == nil && st.Size() > 5<<20 {
+		_ = os.Remove(name + ".1")
+		_ = os.Rename(name, name+".1")
+	}
+	f, err := os.OpenFile(name, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		log.Printf("--log: не могу открыть %s: %v", name, err)
+		return
+	}
+	logFile = f
+	log.SetOutput(f)
+	log.Printf("=== winssh-tunnel запущен (--log), pid=%d ===", os.Getpid())
+}
+
 // main — тонкая точка входа. Вся боевая логика — в runApp(). Здесь только
 // разбор режима запуска: обычная консоль, установка/удаление Windows-службы,
 // или запуск под управлением Service Control Manager. Платформо-зависимая
@@ -616,6 +700,10 @@ func main() {
 		log.Printf("не смог перейти в папку конфига (%s): %v", filepath.Dir(configPath), err)
 	}
 	configFileName = filepath.Base(configPath)
+
+	if args.Log {
+		setupFileLogging()
+	}
 
 	runServiceAware(args, runApp)
 }

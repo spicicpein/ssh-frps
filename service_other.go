@@ -16,5 +16,10 @@ func runServiceAware(args parsedArgs, app func()) {
 		fmt.Println("На этой платформе просто запусти программу напрямую.")
 		return
 	}
+	if args.Schedule || args.Unschedule {
+		fmt.Println("Регистрация в Планировщике заданий (--schedule/--unschedule) — это Windows-фича.")
+		fmt.Println("На этой платформе просто запусти программу напрямую.")
+		return
+	}
 	app()
 }

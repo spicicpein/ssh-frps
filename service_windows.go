@@ -22,6 +22,9 @@ const (
 	defaultRegKey   = "frpwin"      // имя ключа в реестре (services.msc: Properties > Service name)
 	defaultDispName = "Frpwin"      // отображаемое имя (services.msc: колонка Name)
 	defaultDesc     = "Windows frp" // описание службы
+
+	defaultTaskName = "winssh-tunnel"        // имя задачи по умолчанию в Планировщике заданий
+	defaultTaskDesc = "winssh-tunnel (frpc)" // описание задачи по умолчанию
 )
 
 // regKeyOrDefault — какой именно ключ реестра/имя службы использовать:
@@ -33,6 +36,32 @@ func regKeyOrDefault(k string) string {
 		return defaultRegKey
 	}
 	return k
+}
+
+// taskNameOrDefault — аналог regKeyOrDefault для задач Планировщика.
+func taskNameOrDefault(n string) string {
+	if n == "" {
+		return defaultTaskName
+	}
+	return n
+}
+
+// resolveAbsConfigPath вычисляет абсолютный путь к конфигу так же, как при
+// установке службы: -c/--config, если задан, иначе "frpc.toml" рядом с exe.
+// Общая логика для installService и installScheduledTask.
+func resolveAbsConfigPath(args parsedArgs, exePath string) (string, error) {
+	configPath := expandWinEnv(args.Config)
+	if configPath == "" {
+		configPath = filepath.Join(filepath.Dir(exePath), "frpc.toml")
+	}
+	absConfigPath, err := filepath.Abs(configPath)
+	if err != nil {
+		return "", fmt.Errorf("не могу определить абсолютный путь конфига: %w", err)
+	}
+	if _, err := os.Stat(absConfigPath); err != nil {
+		fmt.Printf("Внимание: файл конфига пока не найден: %s\n", absConfigPath)
+	}
+	return absConfigPath, nil
 }
 
 // runServiceAware разбирает аргументы командной строки и решает, как
@@ -53,6 +82,12 @@ func runServiceAware(args parsedArgs, app func()) {
 	case args.Uninstall:
 		mustPrintErr(uninstallService(regKeyOrDefault(args.RegKey)))
 		return
+	case args.Schedule:
+		mustPrintErr(installScheduledTask(args))
+		return
+	case args.Unschedule:
+		mustPrintErr(uninstallScheduledTask(taskNameOrDefault(args.TaskName)))
+		return
 	case args.Start:
 		mustPrintErr(startService(regKeyOrDefault(args.RegKey)))
 		return
@@ -71,7 +106,7 @@ func runServiceAware(args parsedArgs, app func()) {
 		// Старые установленные службы всё ещё передают имя через -k.
 		// Новые службы не добавляют -k в ImagePath, поэтому runAsService
 		// определяет имя службы по PID через Service Control Manager.
-		runAsService(app, args.RegKey)
+		runAsService(app, args.RegKey, args.Log)
 		return
 	}
 
@@ -129,8 +164,14 @@ func (s *winsshService) Execute(args []string, r <-chan svc.ChangeRequest, chang
 	return false, 0
 }
 
-func runAsService(app func(), regKey string) {
-	setupServiceLogging()
+func runAsService(app func(), regKey string, enableLog bool) {
+	// Без --log на диск не пишем вообще ничего (ни winssh-tunnel.log, ни
+	// boot-лог — тот уже отключён в bootlog_windows.go). stdout/stderr
+	// остаются неперенаправленными: у службы и так нет консоли, так что
+	// log.Printf просто уходит в никуда, но диск не трогается.
+	if enableLog {
+		redirectStdHandlesToLog()
+	}
 	bootLog("main: режим службы, regKey=%q, cwd=%q", regKey, mustGetwd())
 	if regKey == "" {
 		var err error
@@ -224,18 +265,9 @@ func installService(args parsedArgs) error {
 	// его как есть (и абсолютизируем, чтобы при запуске под SCM, у
 	// которого рабочая директория по умолчанию System32, путь всё равно
 	// разрешился однозначно).
-	configPath := expandWinEnv(args.Config)
-	if configPath == "" {
-		configPath = filepath.Join(filepath.Dir(exePath), "frpc.toml")
-	}
-	absConfigPath, err := filepath.Abs(configPath)
+	absConfigPath, err := resolveAbsConfigPath(args, exePath)
 	if err != nil {
-		return fmt.Errorf("не могу определить абсолютный путь конфига: %w", err)
-	}
-	if _, err := os.Stat(absConfigPath); err != nil {
-		// Не блокируем установку — конфиг могут положить чуть позже —
-		// но предупреждаем сразу, а не когда служба откажется стартовать.
-		fmt.Printf("Внимание: файл конфига пока не найден: %s\n", absConfigPath)
+		return err
 	}
 
 	m, err := mgr.Connect()
@@ -257,7 +289,7 @@ func installService(args parsedArgs) error {
 		DisplayName: dispName,
 		Description: desc,
 		StartType:   mgr.StartAutomatic,
-	}, serviceCommandArgs(absConfigPath)...)
+	}, serviceCommandArgs(absConfigPath, args.Log)...)
 	if err != nil {
 		return fmt.Errorf("не могу создать службу: %w", err)
 	}
@@ -277,6 +309,11 @@ func installService(args parsedArgs) error {
 	fmt.Printf("  Отображаемое имя:            %s\n", dispName)
 	fmt.Printf("  Описание:                    %s\n", desc)
 	fmt.Printf("  Конфиг:                      %s\n", absConfigPath)
+	if args.Log {
+		fmt.Printf("  Логи на диск:                включены (--log)\n")
+	} else {
+		fmt.Printf("  Логи на диск:                выключены (без --log ничего не пишется)\n")
+	}
 	fmt.Printf("\nЗапусти прямо сейчас: winssh-tunnel.exe start")
 	if args.RegKey != "" {
 		fmt.Printf(" -k %s", regKey)
@@ -374,27 +411,20 @@ func controlService(regKey string, cmd svc.Cmd, to svc.State) error {
 	return nil
 }
 
-// setupServiceLogging направляет логи службы в файл winssh-tunnel.log (в папке
-// конфига — это рабочая папка после chdir в main) и перехватывает stdout/stderr:
-// у службы нет консоли, и без этого сообщения, паники и аварийные дампы Go
-// пропадали бы бесследно. Размер ограничен: при превышении 5 МБ файл
-// переименовывается в .1 (прежний .1 удаляется).
-func setupServiceLogging() {
-	const name = "winssh-tunnel.log"
-	if st, err := os.Stat(name); err == nil && st.Size() > 5<<20 {
-		_ = os.Remove(name + ".1")
-		_ = os.Rename(name, name+".1")
-	}
-	f, err := os.OpenFile(name, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		bootLog("не могу открыть %s: %v", name, err)
+// redirectStdHandlesToLog перенаправляет stdout/stderr в тот же файл
+// winssh-tunnel.log, что уже открыт setupFileLogging() в main.go (только
+// если был передан --log — иначе logFile == nil и функция ничего не
+// делает). У службы нет консоли, и без этого паники и аварийные дампы Go
+// пропадали бы бесследно.
+func redirectStdHandlesToLog() {
+	if logFile == nil {
+		bootLog("--log передан, но logFile пуст (setupFileLogging не открылся?)")
 		return
 	}
-	log.SetOutput(f)
-	os.Stdout, os.Stderr = f, f
-	_ = windows.SetStdHandle(windows.STD_OUTPUT_HANDLE, windows.Handle(f.Fd()))
-	_ = windows.SetStdHandle(windows.STD_ERROR_HANDLE, windows.Handle(f.Fd()))
+	os.Stdout, os.Stderr = logFile, logFile
+	_ = windows.SetStdHandle(windows.STD_OUTPUT_HANDLE, windows.Handle(logFile.Fd()))
+	_ = windows.SetStdHandle(windows.STD_ERROR_HANDLE, windows.Handle(logFile.Fd()))
 	debug.SetTraceback("all")
 	log.Printf("=== winssh-tunnel запущен как служба, pid=%d, go=%s ===", os.Getpid(), runtime.Version())
-	bootLog("лог службы: %s", filepath.Join(mustGetwd(), name))
+	bootLog("лог службы: %s", filepath.Join(mustGetwd(), "winssh-tunnel.log"))
 }
