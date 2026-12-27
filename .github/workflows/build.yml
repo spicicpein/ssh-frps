@@ -19,24 +19,24 @@ jobs:
 
       - name: Check binaries exist
         run: |
-          for f in winssh-tunnel.exe frpc-example.toml README.md; do
+          for f in winssh-tunnel.exe winssh-tunnel-x86.exe frpc-example.toml README.md; do
             test -s "$f" || { echo "нет файла $f"; exit 1; }
           done
-          ls -lh winssh-tunnel.exe
-          sha256sum winssh-tunnel.exe
+          ls -lh winssh-tunnel.exe winssh-tunnel-x86.exe
+          sha256sum winssh-tunnel.exe winssh-tunnel-x86.exe
 
       - name: Write release notes
         run: |
           cat > RELEASE_NOTES.md << 'NOTES'
           ## winssh-tunnel ${{ github.ref_name }}
 
-          **Один файл `winssh-tunnel.exe` для всех версий Windows** (7 / 8 / 8.1 / 10 / 11, Server 2008R2 и новее, x64). Интерактивный шелл выбирается автоматически: ConPTY на Windows 10 1809+, встроенный winpty на старых системах. Никаких отдельных `winpty.dll`, `winpty-agent.exe` и legacy-exe больше нет.
+          **Один и тот же exe для всех версий Windows** (7 / 8 / 8.1 / 10 / 11, Server 2008R2 и новее) — `winssh-tunnel.exe` (x64) или `winssh-tunnel-x86.exe` (32-бит, для старых 32-битных установок). Интерактивный шелл выбирается автоматически: ConPTY на Windows 10 1809+/Server 2019+, встроенный winpty на старых системах (Windows 7/8/8.1, Server 2008R2-2012R2, Windows 10 до 1809). Никаких отдельных `winpty.dll`, `winpty-agent.exe` и legacy-exe — всё внутри одного файла. Windows Vista / Server 2008 (не R2) не поддерживаются — это ограничение самого компилятора Go, не этой программы.
 
-          Конфиг: скопируй `frpc-example.toml` в `frpc.toml` рядом с exe и заполни (все параметры прокомментированы). Подробности, установка как службы, egress-прокси (SOCKS5/HTTP и Shadowsocks) — в `README.md`.
+          Конфиг один и тот же для всех версий и разрядностей: скопируй `frpc-example.toml` в `frpc.toml` рядом с exe и заполни (все параметры прокомментированы). Подробности, установка как службы или задачи Планировщика, egress-прокси (SOCKS5/HTTP и Shadowsocks) — в `README.md`.
 
-          Что внутри: встроенный SSH-сервер с интерактивным шеллом (ConPTY или winpty) и SFTP, клиент frp (SSH Tunnel Gateway) с подключением напрямую или через SOCKS5/HTTP-прокси, служба Windows, стартовая папка `shellDir`, egress SOCKS5/HTTP и Shadowsocks, завершение шелла и его процессов при закрытии окна клиента.
+          Что внутри: встроенный SSH-сервер с интерактивным шеллом (ConPTY или winpty) и SFTP, клиент frp (SSH Tunnel Gateway) с подключением напрямую или через SOCKS5/HTTP-прокси, несколько серверов frp, служба Windows или задача Планировщика как автозапуск, стартовая папка `shellDir`, egress SOCKS5/HTTP и Shadowsocks, завершение шелла и его процессов при закрытии окна клиента.
 
-          В этой версии: диагностика запуска службы Windows. Служба теперь пишет `winssh-tunnel-boot.log` (ранние шаги запуска, рядом с exe) и `winssh-tunnel.log` (все сообщения, паники и аварийные дампы, в папке конфига). Исправлено: если имя службы не удавалось определить через SCM, процесс молча завершался без вызова `svc.Run`, и Windows показывал ошибку 1053 «служба не ответила вовремя»; теперь используется запасное имя. Нативные транспорты frp (tcp, KCP, QUIC, WebSocket) и несколько серверов — как в v0.6.0.
+          В этой версии: флаг `--log` (без него логи на диск вообще не пишутся, ни в одном режиме запуска), запасной автозапуск через Планировщик заданий (`--schedule`, триггеры по старту системы и/или времени, бесконечный перезапуск при падении через `--retry-minutes`), официальная 32-битная сборка.
 
           **Безопасность.** Не используй exe из ветки main, скачанные до 17.10.2026: в них при неудачном входе в консоль печатался настоящий пароль, а защита от перебора не работала. В этом релизе оба дефекта исправлены.
           NOTES
@@ -44,7 +44,7 @@ jobs:
       - name: Create GitHub Release
         run: |
           gh release create "${{ github.ref_name }}" \
-            winssh-tunnel.exe \
+            winssh-tunnel.exe winssh-tunnel-x86.exe \
             frpc-example.toml README.md \
             --title "winssh-tunnel ${{ github.ref_name }}" \
             --notes-file RELEASE_NOTES.md

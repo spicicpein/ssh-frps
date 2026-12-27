@@ -1,9 +1,17 @@
 # Сборка winssh-tunnel.exe (один файл на все версии Windows)
 
-Один exe для Windows 7 / 8 / 8.1 / 10 / 11 и Server 2008R2+ (x64). Собирается
-патченым тулчейном [XTLS/go-win7](https://github.com/XTLS/go-win7): стандартный
-Go после 1.20 требует Windows 10, а наш код и зависимости (Shadowsocks и др.)
-требуют Go 1.23+. Режим шелла (ConPTY или winpty) выбирается при запуске сессии.
+Один и тот же exe (из одного и того же кода, без сборочных флагов под
+конкретную версию Windows) покрывает Windows 7 SP1 / 8 / 8.1 / 10 / 11 и
+Server 2008R2 и новее — x64 и x86 (386), две отдельные сборки, см. ниже.
+Собирается патченым тулчейном [XTLS/go-win7](https://github.com/XTLS/go-win7):
+стандартный Go после 1.20 требует Windows 10, а наш код и зависимости
+(Shadowsocks и др.) требуют Go 1.23+. Режим шелла (ConPTY или winpty)
+выбирается при запуске сессии, не при сборке.
+
+Windows Vista / Server 2008 (не R2) НЕ поддерживаются и поддерживаться не
+будут: это предел самого go-win7 (и ванильный Go перестал собирать под Vista
+ещё на 1.10.8) — не ограничение этой программы. Для Vista/2008 нужен отдельный,
+принципиально другой проект.
 
 ## Сборка
 
@@ -12,14 +20,23 @@ Go после 1.20 требует Windows 10, а наш код и зависим
 curl -L -o go-win7.zip https://github.com/XTLS/go-win7/releases/latest/download/go-for-win7-linux-amd64.zip
 unzip go-win7.zip -d go-win7-sdk
 
-# 2. сборка (зависимости лежат в vendor/, сеть не нужна)
+# 2. сборка x64 (зависимости лежат в vendor/, сеть не нужна)
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 GOFLAGS=-mod=vendor \
   ./go-win7-sdk/bin/go build -trimpath -ldflags="-s -w" -o winssh-tunnel.exe .
+
+# 3. сборка x86 (32-бит, для старых 32-битных установок Windows 7/2012)
+GOOS=windows GOARCH=386 CGO_ENABLED=0 GOFLAGS=-mod=vendor \
+  ./go-win7-sdk/bin/go build -trimpath -ldflags="-s -w" -o winssh-tunnel-x86.exe .
 ```
 
-Собранный exe самодостаточен: winpty встроен через `go:embed`
-(`assets/winpty/`), рядом ничего класть не нужно. Файлы winpty
-распаковываются в папку программы только на системах без ConPTY.
+Оба exe самодостаточны: winpty встроен через `go:embed` (`assets/winpty/`),
+рядом ничего класть не нужно. Файлы winpty распаковываются в папку программы
+только на системах без ConPTY. Конфиг (`frpc.toml`) один и тот же для обеих
+сборок и для всех версий Windows — разницы в формате нет.
+
+x86-сборка собирается и проходит `go vet` чисто (см. "Проверка" ниже), но пока
+не подтверждена тестами на реальном 32-битном железе — при первом
+использовании стоит это проверить отдельно.
 
 ## Встроенный winpty
 
@@ -50,8 +67,9 @@ winpty-agent.exe:  9add1a61155ec47cf6f347faf776b746eebbde1dc9360d81b8a909da34650
 ## Проверка
 
 ```bash
-CGO_ENABLED=0 go test -mod=vendor ./...        # логика, тесты с curl
-GOOS=windows go vet -mod=vendor .              # статическая проверка под Windows
+CGO_ENABLED=0 go test -mod=vendor ./...                # логика, тесты с curl
+GOOS=windows GOARCH=amd64 go vet -mod=vendor .         # статическая проверка под Windows x64
+GOOS=windows GOARCH=386 go vet -mod=vendor .           # то же под Windows x86
 ```
 
 ## Зависимости нативных транспортов (frp 0.55.1)
